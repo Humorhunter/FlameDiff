@@ -1,86 +1,71 @@
-# FlameDiff — Multi-Field Turbulent Flame Reconstruction & Super-Resolution
+# FlameDiff — Unconditional Latent Diffusion & Adap-DPS for Turbulent Flame Reconstruction
 
-Unified latent diffusion framework for single- (`T`) and multi-field (`T, OH, HO2`) turbulent flame reconstruction across **8-sensor sparse reconstruction**, **central inpainting**, **4× spatial super-resolution**, and **zero-retraining cross-field inversion** (e.g., `T-only → T, OH, HO2`).
+Canonical **unconditional** FlameDiff codebase built directly on the original FlameDiff structure (`config/default_training.yaml`, `dataset.py`, `encoder_training.py`, `vit_training.py`, `training/FlameAgent.py`, `inference.py`), upgraded to pure PyTorch + PyYAML with leak-free temporal splits, standardized $\mathcal{N}(0,1)$ latents, cosine EMA training, and native **Adaptive Normalized DPS (`Adap-DPS`)** across **`2× / 4× / 8× / 16×` super-resolution**, **8-sensor reconstruction**, and **central inpainting**.
 
-> **Latest Visual Progress Report**: [`reports/progress_report_20261126.md`](./reports/progress_report_20261126.md)  
-> **Archived ablation/diagnostic scripts**: branch `archive/experiments-20261126`
+> **Progress Report**: [`reports/progress_report_20261126.md`](./reports/progress_report_20261126.md)  
+> **Archived scripts**: branch `archive/experiments-20261126` | **Original 3299-ep baseline ckpt**: branch `model/epoch-3299`
 
 ---
 
-## Core Architecture & Code Map
+## Core Code Map
 
 | File | Role |
 |---|---|
-| `model/EnDeCoder.py` | Legacy CNN AE & Multi-Scale Convolutional AE (`--ae-arch mscae`, parallel `3/5/7` conv + `PixelShuffle`) |
-| `model/LatentUNet.py` | Multi-scale Attention U-Net latent diffusion prior (`--prior-arch unet`) |
-| `model/ViTDecoder.py` | Transformer latent diffusion prior (`--prior-arch vit`) |
-| `spatial_data.py` | Leak-free `train/val/test` + Leave-One-Case-Out (`--holdout-cases`) loader for `T` / `T, OH, HO2` |
-| `spatial.py` | Stage 1 AE/MSCAE training & Stage 2 unconditional prior training (with frozen-latent RAM caching & cosine EMA) |
-| `spatial_mmps.py` / `spatial_mmps_sampler.py` | Matrix-free Woodbury GMRES **Channel-Whitened Adaptive MMPS** & **Adaptive Normalized DPS** |
-| `spatial_mmps_observation.py` | Linear operators (`sensors`, `inpaint`, `sr`) with exact adjoints and channel-selective `--observed-fields` |
-| `spatial_mmps_reconstruct.py` | Unified reconstruction & held-out evaluation CLI (4-draw CRPS, 2D power spectra, noise tests) |
-| `train_eval_3ch_unet.py` | Dedicated 3-field supervised U-Net baselines (`sr`, `inpaint`, Voronoi `sensors`) |
-| `test_spatial_mmps.py` | 26-test unit & mathematical verification suite |
+| `config/default_training.yaml` | Single source of truth for channels (`data.fields`), temporal splits, AE/Prior architecture, and `Adap-DPS` defaults |
+| `dataset.py` | Leak-free temporal split (`[0,130)` / `[140,160)` / `[170,200)`), train-only normalization, matched-channel loading (`["T"]` / `["T","OH","HO2"]`) |
+| `model/EnDeCoder.py` | Upgraded `AutoEnDecoder` (`linear` latent/output, zero dead-ReLU) + optional `MultiScaleAutoEnDecoder` (`arch: mscae`) |
+| `model/ViTDecoder.py` / `model/LatentUNet.py` | Unconditional `ViTDecoder` (`num_feats=0`, default) + optional 4-level `LatentUNet` (`prior_arch: unet`) |
+| `training/EnDecoderAgent.py` | Pure-PyTorch Stage-1 AE wrapper (MSE + gradient L1 + latent reg, self-contained checkpoints) |
+| `training/FlameAgent.py` | Pure-PyTorch Stage-2 unconditional diffusion agent: $\mathcal{N}(0,1)$ latent scaling, cosine DDPM, EMA, and native `sample_adap_dps()` |
+| `encoder_training.py` / `vit_training.py` | Canonical Stage-1 AE & Stage-2 unconditional prior training scripts (frozen-AE latent RAM caching, Volta/Ampere/MPS/CPU auto-AMP) |
+| `inference.py` | Native `Adap-DPS` inference & evaluation (`sr 2x–16x`, `sensors`, `inpaint`, `uncond`) reporting `RMSE`, `MAE`, `NMAE (%)`, `1200K IoU`, `HF%` |
+| `train_eval_sr_multiscale_unet.py` | Dedicated per-scale (`2× / 4× / 8× / 16×`) supervised U-Net SR baselines |
+| `test_uncond_flamediff.py` / `test_spatial_mmps.py` | 30-test end-to-end verification suite |
 
 ---
 
 ## Quick Start
 
-### 1. Environment
+### 1. Environment & Tests
 ```bash
-pip install torch numpy scipy "diffusers==0.31.0"
-python -m unittest test_spatial_mmps.py   # 26/26 tests
+pip install torch numpy pyyaml matplotlib "diffusers>=0.31.0,<0.35"
+pytest test_uncond_flamediff.py test_spatial_mmps.py -q   # 30/30 pass
 ```
 
-### 2. Train 3-Field `(T, OH, HO2)` Unconditional Prior
+### 2. Stage 1 — Train AutoEncoder
 ```bash
-DATA=../H2_Tco_jet_flames_3fields
-OUT=outputs/mscae-unet-3field
+# Default: single-field T, upgraded AutoEnDecoder (linear latent/output)
+python encoder_training.py --config config/default_training.yaml
 
-# Stage 1: Multi-scale AE (3 fields -> 2x48x64 linear latent)
-python spatial.py train ae --data "$DATA" --fields T OH HO2 \
-  --ae-arch mscae --latent-channels 2 --ae-output-activation linear --ae-latent-activation linear \
-  --ae-loss mse --ae-grad-weight 0.02 --ae-latent-tv-weight 1e-3 --ae-channel-balance \
-  --lr-schedule cosine --learning-rate 3e-4 --batch-size 16 --epochs 80 --device cuda \
-  --output "$OUT/mscae3.pt"
-
-# Stage 2: Standardized unit-variance cosine EMA LatentUNet prior
-python spatial.py train prior --data "$DATA" --ae-checkpoint "$OUT/mscae3.pt" \
-  --prior-arch unet --standardize-latent --beta-schedule squaredcos_cap_v2 --ema-decay 0.999 \
-  --batch-size 16 --learning-rate 1e-4 --lr-schedule cosine --max-steps 120000 --device cuda \
-  --output "$OUT/unet_prior3.pt"
+# Optional: switch to 3-field matched channels or MSCAE via CLI overrides
+python encoder_training.py --config config/default_training.yaml \
+  --set exp_name=flamediff_3ch --set data.fields=T,OH,HO2 --set autoencoder.latent_channels=3
 ```
 
-### 3. Zero-Retraining Multi-Task & Cross-Field Reconstruction
+### 3. Stage 2 — Train Unconditional Prior (Adap-DPS Native)
 ```bash
-# 8-Sensor 3-ch (Channel-Whitened Adaptive MMPS)
-python spatial_mmps_reconstruct.py evaluate --task sensors --observed-fields T,OH,HO2 \
-  --guidance-mode mmps --mmps-channel-whiten --mmps-adaptive-weight 0.30 \
-  --checkpoint "$OUT/unet_prior3.pt" --data "$DATA" --split test --panel 9 --steps 50 --draws 4 \
-  --device cuda --output "$OUT/test9_sensors_mmps.json"
+# Default: unconditional ViTDecoder (num_feats=0), N(0,1) standardized latents, cosine EMA
+python vit_training.py --config config/default_training.yaml
 
-# Central Inpaint 3-ch (Fast Adaptive DPS, ~1.8s/draw on A100)
-python spatial_mmps_reconstruct.py evaluate --task inpaint --observed-fields T,OH,HO2 \
-  --guidance-mode dps --dps-weight 0.30 --dps-channel-balance \
-  --checkpoint "$OUT/unet_prior3.pt" --data "$DATA" --split test --panel 9 --steps 100 --draws 4 \
-  --device cuda --output "$OUT/test9_inpaint_dps.json"
-
-# Zero-Retraining Cross-Field Inversion (Low-Res T-only -> T, OH, HO2)
-python spatial_mmps_reconstruct.py evaluate --task sr --observed-fields T \
-  --guidance-mode mmps --mmps-adaptive-weight 0.30 --warm-strength 0.0 \
-  --checkpoint "$OUT/unet_prior3.pt" --data "$DATA" --split test --panel 9 --steps 50 --draws 4 \
-  --device cuda --output "$OUT/test9_sr_tonly.json"
+# Optional: switch to LatentUNet prior
+python vit_training.py --config config/default_training.yaml \
+  --set diffusion.prior_arch=unet --set diffusion.max_steps=15000
 ```
 
----
+### 4. Zero-Retraining `Adap-DPS` Inference (`2× ~ 16×` SR, Sensors, Inpaint)
+```bash
+CKPT=outputs/flamediff_uncond/prior_vit/best.pt
 
-## Key Results Summary (`test9` Held-Out Panel, 3 Fields)
+python inference.py --ckpt "$CKPT" --task sr --sr-scale 4  --draws 4
+python inference.py --ckpt "$CKPT" --task sr --sr-scale 16 --draws 4
+python inference.py --ckpt "$CKPT" --task sensors --draws 4
+python inference.py --ckpt "$CKPT" --task inpaint --draws 4
+python inference.py --ckpt "$CKPT" --task uncond --num 4
+```
 
-| Task | `Adap-W-MMPS` (Ours, Zero-Retrain) | `Adap-DPS` (Zero-Retrain) | 3-ch Supervised U-Net (Per-Task) |
-|---|---|---|---|
-| **8-Sensor Clean** (`T` / `OH` / `HO2`) | `71.3 K` / **`54.5%`** / `72.0%` | **`70.3 K`** / `55.8%` / **`70.0%`** | `64.3 K` / `52.8%` / `71.6%` *(OH HF 23× loss)* |
-| **8-Sensor 30% Noise** | **`74.1 K`** / **`57.0%`** / **`76.8%`** | **`72.0 K`** / **`56.9%`** / **`70.5%`** | `92.1 K` / `71.5%` / `104.6%` *(degrades 19–43%)* |
-| **Central Inpaint** | `122.6 K` / **`54.8%`** / `77.2%` | `119.8 K` / `55.6%` / `71.3%` | `104.2 K` / `47.5%` / `66.6%` *(OH HF 10× loss)* |
-| **4× SR (`T-only → 3ch`)** | **`10.2 K` / `18.0%` / `42.0%`** *(IoU 0.703)* | `10.6 K` / `18.7%` / `43.4%` | *Cannot run without retraining* |
-
-*(Original upstream Lightning scripts `encoder_training.py` / `vit_training.py` / `inference.py` remain intact for baseline reproduction.)*
+### 5. Supervised U-Net Multi-Scale SR Baselines (`2× ~ 16×`)
+```bash
+python train_eval_sr_multiscale_unet.py \
+  --data-root ../H2_Tco_jet_flames_3fields \
+  --out-dir outputs/sr_unet_2x_16x --scales 2,4,8,16 --epochs 30
+```

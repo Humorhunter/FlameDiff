@@ -1,28 +1,66 @@
-cache_path: /data15/jinkun.liu.2502/CodeSpace/FlameDiff/dataset
-exp_name: vit
-log_dir: /data15/jinkun.liu.2502/CodeSpace/FlameDiff/exp/${exp_name}/${now:%Y-%m-%d-%H-%M-%S}
-endecoder_ckpt: /data15/jinkun.liu.2502/CodeSpace/FlameDiff/weights/EnDecoder_new.ckpt
-ckpt_path: /data15/jinkun.liu.2502/CodeSpace/FlameDiff/exp/vit/2025-03-11-16-47-46/vit/version_0/checkpoints/flame-epoch=1999-val_loss=0.01.ckpt
+# Canonical Unconditional FlameDiff Configuration (Adap-DPS Native)
+# All future checkpoints and experiments build on this config and training pipeline.
+
+cache_path: ../H2_Tco_jet_flames_3fields/9cases_slice_5_200_192_256
+exp_name: flamediff_uncond
+log_dir: ./outputs/${exp_name}
 seed: 0
+device: auto  # auto | cuda | mps | cpu
 
-sensors: [[20, 95], [70, 95], [110, 80], [110, 110], [160, 75], [160, 120], [200, 75], [200, 120]]
+data:
+  # Matched-channel reconstruction: whatever channels are configured here are
+  # encoded, generated, and guided together (no cross-field missing-channel logic).
+  # Examples: ["T"] | ["OH"] | ["HO2"] | ["T", "OH", "HO2"]
+  fields: ["T"]
+  train_frames: [0, 130]   # Strict temporal split (zero adjacent-frame leakage)
+  val_frames: [140, 160]
+  test_frames: [170, 200]
+  holdout_cases: []        # Optional leave-one-case-out evaluation, e.g. ["T1050"]
+  num_workers: 4
 
-flame_agent:
-  params:
-    endecoder_ckpt: ${endecoder_ckpt}
-    sensors: ${sensors}
-    # ckpt_path: ${ckpt_path}
-    
-trainer:
-  max_epochs: 2000
-  check_val_every_n_epoch: 50
-  log_every_n_steps: 1
-  strategy: ddp
-  gradient_clip_val: 1.0
+autoencoder:
+  # legacy: upgraded original AutoEnDecoder (linear output/latent, zero dead-ReLU)
+  # mscae:  MultiScaleAutoEnDecoder (parallel 3/5/7 conv + GroupNorm + SiLU + PixelShuffle)
+  arch: legacy
+  latent_channels: 1       # Recommend >= len(data.fields) (e.g. 1 or 2 for T; 2 or 3 for 3-field)
+  latent_activation: linear  # linear (required for N(0,1) standardization + Adap-DPS) | tanh
+  output_activation: linear  # linear (eliminates dead-ReLU saturation) | relu
+  epochs: 80
+  batch_size: 16
+  lr: 3.0e-4
+  grad_loss_weight: 0.05   # Finite-difference gradient L1 for sharp flame fronts
+  latent_reg_weight: 1.0e-4
+  latent_tv_weight: 0.0    # Optional latent spatial TV regularization (useful for mscae)
+  save_every: 20
 
-dataloader:
-  batch_size: 32
-  shuffle: True
-  num_workers: 8
+diffusion:
+  # vit:  original ViTDecoder made unconditional (num_feats=0)
+  # unet: 4-level attention LatentUNet
+  prior_arch: vit
+  d_model: 256
+  num_heads: 8
+  num_layers: 8
+  unet_base_channels: 64
+  num_train_timesteps: 1000
+  beta_schedule: squaredcos_cap_v2  # Cosine schedule, stable with Adap-DPS
+  timestep_spacing: trailing
+  clip_sample: true
+  clip_sample_range: 4.0            # Safe bound in N(0,1)-standardized latent space
+  epochs: 80
+  max_steps: null                   # Optional hard step budget (e.g. 15000)
+  batch_size: 16
+  lr: 2.0e-4
+  ema_decay: 0.999
+  grad_clip: 1.0
+  cache_latents: true               # Pre-encode frozen AE latents into RAM (5-10x speedup)
+  save_every: 20
+  endecoder_ckpt: null              # Auto-resolves to <log_dir>/autoencoder/best.pt if null
 
-
+adap_dps:
+  steps: 100
+  dps_weight: 0.30                  # Wu et al. (2025) adaptive normalized guidance weight
+  guidance_max_timestep: 950        # Skip guidance for t > 950 where alpha_bar ~ 0
+  channel_balance: true             # Balance multi-channel residuals by 1 / norm_std^2
+  project_observation: true         # Optional exact linear measurement projection at output
+  draws: 4
+  sensors: [[20, 95], [70, 95], [110, 80], [110, 110], [160, 75], [160, 120], [200, 75], [200, 120]]
