@@ -47,6 +47,7 @@ def encode_dataset_to_ram(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train canonical unconditional FlameDiff diffusion prior (Stage 2).")
     parser.add_argument("--config", default="config/default_training.yaml", help="Path to YAML config.")
+    parser.add_argument("--resume", default=None, help="Optional checkpoint path to resume denoiser/EMA/epoch from.")
     parser.add_argument("--set", action="append", default=[], dest="overrides", help="Override config key=value.")
     args = parser.parse_args()
 
@@ -163,11 +164,32 @@ def main() -> None:
     )
 
     best_val = float("inf")
+    start_epoch = 1
     global_step = 0
     history = []
+    if args.resume:
+        r_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        agent.ema_denoiser.load_state_dict(r_ckpt["weights"], strict=True)
+        agent.denoiser.load_state_dict(r_ckpt.get("raw_weights", r_ckpt["weights"]), strict=True)
+        start_epoch = int(r_ckpt.get("epoch", 0)) + 1
+        global_step = int(r_ckpt.get("global_step", (start_epoch - 1) * len(train_loader)))
+        best_pt = out_dir / "best.pt"
+        if best_pt.is_file():
+            best_val = float(torch.load(best_pt, map_location="cpu", weights_only=False).get("val_loss", float("inf")))
+        else:
+            best_val = float(r_ckpt.get("val_loss", float("inf")))
+        for _ in range(global_step):
+            sched.step()
+        print(
+            f"[Prior] Resumed from {args.resume} at epoch={start_epoch - 1} step={global_step} "
+            f"(existing best_val={best_val:.6f}, lr={sched.get_last_lr()[0]:.3e})",
+            flush=True,
+        )
     t0 = perf_counter()
 
-    for ep in range(1, epochs + 1):
+    ep = start_epoch - 1
+    va_loss = best_val
+    for ep in range(start_epoch, epochs + 1):
         agent.denoiser.train()
         tr_loss = 0.0
         n_seen = 0

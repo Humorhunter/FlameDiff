@@ -2,6 +2,7 @@
 
 Canonical **unconditional** FlameDiff codebase built directly on the original FlameDiff structure (`config/default_training.yaml`, `dataset.py`, `encoder_training.py`, `vit_training.py`, `training/FlameAgent.py`, `inference.py`), upgraded to pure PyTorch + PyYAML with leak-free temporal splits, standardized $\mathcal{N}(0,1)$ latents, cosine EMA training, and native **Adaptive Normalized DPS (`Adap-DPS`)** across **`2× / 4× / 8× / 16×` super-resolution**, **8-sensor reconstruction**, and **central inpainting**.
 
+> **Best Pretrained Checkpoints (Release `v1.0-uncond-T-best`)**: [Download on GitHub Releases](https://github.com/Humorhunter/FlameDiff/releases/tag/v1.0-uncond-T-best) (`flamediff_uncond_T_prior_vit_best_ep136.pt`, `autoencoder_best_ep80.pt`, `ep1250.pt`)  
 > **Progress Report**: [`reports/progress_report_20261126.md`](./reports/progress_report_20261126.md)  
 > **Archived scripts**: branch `archive/experiments-20261126` | **Original 3299-ep baseline ckpt**: branch `model/epoch-3299`
 
