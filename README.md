@@ -70,3 +70,16 @@ python train_eval_sr_multiscale_unet.py \
   --data-root ../H2_Tco_jet_flames_3fields \
   --out-dir outputs/sr_unet_2x_16x --scales 2,4,8,16 --epochs 30
 ```
+
+---
+
+## Temperature-Field Visual Comparisons (`best_ep136.pt` / `ep1250.pt`, `test9`)
+
+**1. `2× ~ 16×` Super-Resolution (`T1050`: Bicubic vs. Supervised U-Net vs. `ep3299` vs. `best_ep136 + Adap-DPS`)**
+![2x to 16x SR comparison](./reports/figures/fig1_T_sr_2x_16x_compare.png)
+
+**2. 8-Sensor Sparse Reconstruction Across 4 Cases (`T1030 / T1050 / T1060 / T1070`)**
+![8-sensor multi-case comparison](./reports/figures/fig2_T_8sensors_multicase_compare.png)
+
+**3. Single Weight (`best_ep136.pt`) Zero-Retraining Across 6 Tasks (`T1050`)**
+![Single weight all tasks overview](./reports/figures/fig3_T_best_ep136_all_tasks.png)
