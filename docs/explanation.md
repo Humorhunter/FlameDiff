@@ -313,7 +313,7 @@ MMPS：      方向 = 线性系统解出的 score，长度 = 由解决定
 
 ### 6.4 代码对应
 
-在当前 `main` 分支中，原生 **Adaptive Normalized DPS**（Wu et al., *Combust. Flame* 282, 2025）直接实现于 `training/FlameAgent.py` 的 `FlameAgent.sample_adap_dps` 并由 `inference.py` 调用（`grad` 为损失 $\frac{1}{2}\|y - A(D(\hat{z}_0))\|_2^2$ 对 $z_t$ 的梯度）：
+在当前 `main` 分支中，原生 **Adaptive Normalized DPS**（Wu et al., *Combust. Flame* 282, 2025）直接实现于 `training/FlameAgent.py` 的 `FlameAgent.sample_adap_dps` 并由 `inference.py` 调用（`grad` 为残差平方损失 `0.5 * ||y - A(D(z0_hat))||^2` 对 `z_t` 的梯度）：
 
 ```python
 step_dir = (float(dps_weight) * eps_n / grad_n.clamp_min(1e-12)) * grad_d
