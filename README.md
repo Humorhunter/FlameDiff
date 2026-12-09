@@ -20,6 +20,7 @@ Canonical **unconditional** FlameDiff codebase built directly on the original Fl
 | `training/FlameAgent.py` | Pure-PyTorch Stage-2 unconditional diffusion agent: $\mathcal{N}(0,1)$ latent scaling, cosine DDPM, EMA, and native `sample_adap_dps()` |
 | `encoder_training.py` / `vit_training.py` | Canonical Stage-1 AE & Stage-2 unconditional prior training scripts (frozen-AE latent RAM caching, Volta/Ampere/MPS/CPU auto-AMP) |
 | `inference.py` | Native `Adap-DPS` inference & evaluation (`sr 2x–16x`, `sensors`, `inpaint`, `uncond`) reporting `RMSE`, `MAE`, `NMAE (%)`, `1200K IoU`, `HF%` |
+| `eval_sr_panel.py` | Batched multi-scale (`2×–16×`) evaluation on expanded test panels (`test45` / `test135` / `full`) reporting `mean ± std` with `--resume` |
 | `train_eval_sr_multiscale_unet.py` | Dedicated per-scale (`2× / 4× / 8× / 16×`) supervised U-Net SR baselines |
 | `test_uncond_flamediff.py` / `test_spatial_mmps.py` | 30-test end-to-end verification suite |
 
