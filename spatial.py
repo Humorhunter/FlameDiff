@@ -257,7 +257,7 @@ def train(args):
             "output_activation": args.ae_output_activation,
             "latent_activation": getattr(args, "ae_latent_activation", "tanh"),
         }
-        if ae_arch == "mscae":
+        if ae_arch in ("mscae", "mslatent3"):
             ae_config["base_channels"] = int(getattr(args, "ae_base_channels", 48))
         grad_weight = float(args.ae_grad_weight)
         latent_reg = float(getattr(args, "ae_latent_reg", 0.0))
@@ -272,7 +272,12 @@ def train(args):
             raise ValueError("--ae-latent-tv-weight must be finite and non-negative")
 
         model = build_autoencoder(ae_config).to(device)
-        out_head = model.decoder.conv8 if ae_arch == "legacy" else model.decoder.out_conv
+        if ae_arch == "legacy":
+            out_head = model.decoder.conv8
+        elif ae_arch == "mslatent3":
+            out_head = model.decoder.body.out_conv
+        else:
+            out_head = model.decoder.out_conv
         if ae_config["output_activation"] == "relu":
             torch.nn.init.zeros_(out_head.weight)
             torch.nn.init.constant_(out_head.bias, 0.5)
@@ -767,12 +772,12 @@ def main():
     training.add_argument("--learning-rate", type=float)
     training.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant",
                           help="Learning-rate schedule")
-    training.add_argument("--ae-arch", choices=("legacy", "mscae"), default="legacy",
-                          help="Autoencoder architecture (mscae = parallel 3/5/7 multiscale + PixelShuffle)")
+    training.add_argument("--ae-arch", choices=("legacy", "mscae", "mslatent3"), default="legacy",
+                          help="Autoencoder architecture (mscae = multiscale conv; mslatent3 = 3-level joint latent)")
     training.add_argument("--ae-base-channels", default=48, type=positive_int,
-                          help="Base channel width for --ae-arch mscae")
+                          help="Base channel width for --ae-arch mscae/mslatent3")
     training.add_argument("--latent-channels", default=1, type=positive_int,
-                          help="Autoencoder latent channel count (default 1)")
+                          help="Autoencoder latent channel count per level (mslatent3 uses 3x joint channels; default 1)")
     training.add_argument("--ae-output-activation", choices=("relu", "linear"), default="relu",
                           help="Autoencoder decoder output activation (linear removes dead-ReLU zones)")
     training.add_argument("--ae-latent-activation", choices=("tanh", "linear"), default="tanh",

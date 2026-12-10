@@ -112,6 +112,7 @@ class AutoEncoderAgent(nn.Module):
             "field_ranges": self.field_ranges,
             "channel_stats": self.channel_stats,
             "ae_config": dict(self.ae_config),
+            "joint_latent_channels": int(getattr(self.model, "latent_channels", self.ae_config.get("latent_channels", 1))),
             "split_config": split_config or {},
             "epoch": int(epoch),
             "val_loss": float(val_loss),

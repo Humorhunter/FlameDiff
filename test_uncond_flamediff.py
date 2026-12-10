@@ -69,6 +69,7 @@ def test_dataset_strict_temporal_split_and_no_leakage(tmp_path: Path):
 @pytest.mark.parametrize("ae_arch,prior_arch,fields", [
     ("legacy", "vit", ("T",)),
     ("mscae", "unet", ("T", "OH", "HO2")),
+    ("mslatent3", "vit", ("T",)),
 ])
 def test_ae_prior_and_adap_dps_end_to_end(tmp_path: Path, ae_arch: str, prior_arch: str, fields: tuple[str, ...]):
     c_in = len(fields)
@@ -107,10 +108,18 @@ def test_ae_prior_and_adap_dps_end_to_end(tmp_path: Path, ae_arch: str, prior_ar
         field_ranges=ranges,
         channel_stats=stats,
     )
+    expected_latent = c_in * 3 if ae_arch == "mslatent3" else c_in
+    if ae_arch == "mslatent3":
+        z1, z2, z3 = ae_agent.model.encode_levels(x)
+        assert tuple(z1.shape) == (2, c_in, 12, 16)
+        assert tuple(z2.shape) == (2, c_in, 24, 32)
+        assert tuple(z3.shape) == (2, c_in, 48, 64)
+
     with torch.no_grad():
         raw_z = flame.autoendecoder.encoder(x)
+    assert raw_z.shape[1] == expected_latent
     mean_v, std_v = flame.fit_latent_scale(raw_z)
-    assert len(mean_v) == c_in and all(s > 0 for s in std_v)
+    assert len(mean_v) == expected_latent and all(s > 0 for s in std_v)
     z_std = flame.standardize_latent(raw_z)
     assert abs(float(z_std.mean())) < 1e-4
 

@@ -1,0 +1,61 @@
+# Three-level joint-latent FlameDiff configuration.
+# AE: T -> z1(12x16) + z2(24x32) + z3(48x64) -> T_hat
+# Diffusion: one denoiser jointly models concat(up(z1), up(z2), z3) at 48x64.
+
+cache_path: ../H2_Tco_jet_flames_3fields/9cases_slice_5_200_192_256
+exp_name: flamediff_mslatent3
+log_dir: ./outputs/${exp_name}
+seed: 0
+device: auto
+
+data:
+  fields: ["T"]
+  train_frames: [0, 130]
+  val_frames: [140, 160]
+  test_frames: [170, 200]
+  holdout_cases: []
+  num_workers: 4
+
+autoencoder:
+  arch: mslatent3
+  latent_channels: 1       # per-level channels; joint latent has 3x this many channels
+  latent_activation: linear
+  output_activation: linear
+  base_channels: 48
+  epochs: 80
+  batch_size: 16
+  lr: 3.0e-4
+  grad_loss_weight: 0.05
+  latent_reg_weight: 1.0e-4
+  latent_tv_weight: 0.0
+  save_every: 20
+
+diffusion:
+  prior_arch: vit            # vit | unet; in_channels is inferred as 3 * latent_channels
+  d_model: 256
+  num_heads: 8
+  num_layers: 8
+  unet_base_channels: 64
+  num_train_timesteps: 1000
+  beta_schedule: squaredcos_cap_v2
+  timestep_spacing: trailing
+  clip_sample: true
+  clip_sample_range: 4.0
+  epochs: 80
+  max_steps: null
+  batch_size: 16
+  lr: 2.0e-4
+  ema_decay: 0.999
+  grad_clip: 1.0
+  cache_latents: true
+  save_every: 20
+  endecoder_ckpt: null       # auto-resolves to <log_dir>/autoencoder/best.pt
+
+adap_dps:
+  steps: 100
+  dps_weight: 0.30
+  guidance_max_timestep: 950
+  channel_balance: true
+  project_observation: true
+  draws: 4
+  sensors: [[20, 95], [70, 95], [110, 80], [110, 110], [160, 75], [160, 120], [200, 75], [200, 120]]

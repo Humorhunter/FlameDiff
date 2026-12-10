@@ -77,7 +77,6 @@ class FlameAgent(nn.Module):
         super().__init__()
         self.fields = tuple(fields)
         self.ae_config = dict(ae_config)
-        self.latent_channels = int(self.ae_config.get("latent_channels", len(self.fields)))
         self.field_ranges = {fn: [float(field_ranges[fn][0]), float(field_ranges[fn][1])] for fn in self.fields} if field_ranges else {}
         self.channel_stats = dict(channel_stats) if channel_stats else {}
         self.ema_decay = float(ema_decay)
@@ -86,6 +85,11 @@ class FlameAgent(nn.Module):
         self.autoendecoder = build_autoencoder(self.ae_config)
         if ae_weights is not None:
             self.autoendecoder.load_state_dict(ae_weights, strict=True)
+        # For legacy/mscae this equals ae_config["latent_channels"]; for
+        # mslatent3 it is 3 * the per-level channel count.
+        self.latent_channels = int(
+            getattr(self.autoendecoder, "latent_channels", self.ae_config.get("latent_channels", len(self.fields)))
+        )
         self.autoendecoder.eval()
         self.autoendecoder.requires_grad_(False)
 

@@ -305,8 +305,173 @@ class MultiScaleAutoEnDecoder(nn.Module):
         return self.decoder(self.encoder(x))
 
 
+class MultiScaleLatentEncoder(nn.Module):
+    """Three-level latent encoder for joint multi-scale diffusion.
+
+    Produces three latent maps from one image:
+
+    - ``z3``: ``(C, 48, 64)`` fine latent
+    - ``z2``: ``(C, 24, 32)`` medium latent, derived from ``z3``
+    - ``z1``: ``(C, 12, 16)`` coarse latent, derived from ``z2``
+
+    ``forward`` returns one joint tensor ``(3C, 48, 64)`` so the existing
+    diffusion training/sampling path can treat it exactly like a single latent.
+    """
+
+    def __init__(
+        self,
+        latent_channels: int = 1,
+        in_channels: int = 3,
+        base_channels: int = 48,
+        latent_activation: str = "linear",
+    ):
+        super().__init__()
+        if latent_channels < 1 or in_channels < 1:
+            raise ValueError("latent_channels and in_channels must be positive integers")
+        if latent_activation not in ("tanh", "linear"):
+            raise ValueError("latent_activation must be 'tanh' or 'linear'")
+        self.in_channels = int(in_channels)
+        self.level_channels = int(latent_channels)
+        self.latent_channels = self.level_channels * 3
+        self.base_channels = int(base_channels)
+        self.latent_activation = latent_activation
+
+        c1 = self.base_channels
+        c2 = self.base_channels * 2
+        self.stem = _MultiScaleBlock(self.in_channels, c1, stride=1)
+        self.down1 = _MultiScaleBlock(c1, c1, stride=2)     # 96 x 128
+        self.mid1 = _MultiScaleBlock(c1, c2, stride=1)
+        self.down2 = _MultiScaleBlock(c2, c2, stride=2)     # 48 x 64
+        self.mid2 = _MultiScaleBlock(c2, c2, stride=1)
+
+        self.to_z3 = nn.Conv2d(c2, self.level_channels, kernel_size=1)
+        self.down_z3 = _MultiScaleBlock(self.level_channels, self.level_channels, stride=2)
+        self.to_z2 = nn.Conv2d(self.level_channels, self.level_channels, kernel_size=1)
+        self.down_z2 = _MultiScaleBlock(self.level_channels, self.level_channels, stride=2)
+        self.to_z1 = nn.Conv2d(self.level_channels, self.level_channels, kernel_size=1)
+
+    def _activate(self, z: torch.Tensor) -> torch.Tensor:
+        return torch.tanh(z) if self.latent_activation == "tanh" else z
+
+    def encode_levels(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h = self.stem(x)
+        h = self.down1(h)
+        h = self.mid1(h)
+        h = self.down2(h)
+        h = self.mid2(h)
+
+        z3 = self._activate(self.to_z3(h))
+        z2 = self._activate(self.to_z2(self.down_z3(z3)))
+        z1 = self._activate(self.to_z1(self.down_z2(z2)))
+        return z1, z2, z3
+
+    @staticmethod
+    def join_levels(z1: torch.Tensor, z2: torch.Tensor, z3: torch.Tensor) -> torch.Tensor:
+        z1_up = F.interpolate(z1, size=z3.shape[-2:], mode="nearest")
+        z2_up = F.interpolate(z2, size=z3.shape[-2:], mode="nearest")
+        return torch.cat([z1_up, z2_up, z3], dim=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.join_levels(*self.encode_levels(x))
+
+
+class MultiScaleLatentDecoder(nn.Module):
+    """Decoder for a joint three-level latent tensor ``(3C, 48, 64)``."""
+
+    def __init__(
+        self,
+        latent_channels: int = 1,
+        out_channels: int = 3,
+        base_channels: int = 48,
+        output_activation: str = "linear",
+    ):
+        super().__init__()
+        if latent_channels < 1 or out_channels < 1:
+            raise ValueError("latent_channels and out_channels must be positive integers")
+        self.level_channels = int(latent_channels)
+        self.latent_channels = self.level_channels * 3
+        self.out_channels = int(out_channels)
+        self.in_channels = int(out_channels)
+        self.base_channels = int(base_channels)
+        self.output_activation = output_activation
+
+        self.z1_up = _SubpixelUpsample(self.level_channels, self.level_channels)  # 12 -> 24
+        self.fuse2 = _MultiScaleBlock(self.level_channels * 2, self.level_channels, stride=1)
+        self.z2_up = _SubpixelUpsample(self.level_channels, self.level_channels)  # 24 -> 48
+        self.fuse3 = _MultiScaleBlock(self.level_channels * 2, self.level_channels, stride=1)
+        self.body = MultiScaleDecoder(
+            latent_channels=self.level_channels,
+            out_channels=self.out_channels,
+            base_channels=self.base_channels,
+            output_activation=self.output_activation,
+        )
+
+    def split_latent(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if z.shape[1] != self.latent_channels:
+            raise ValueError(
+                f"Expected joint latent with {self.latent_channels} channels, got {z.shape[1]}"
+            )
+        z1u, z2u, z3 = torch.split(z, self.level_channels, dim=1)
+        z1 = F.interpolate(z1u, size=(12, 16), mode="nearest")
+        z2 = F.interpolate(z2u, size=(24, 32), mode="nearest")
+        return z1, z2, z3
+
+    def forward_levels(self, z1: torch.Tensor, z2: torch.Tensor, z3: torch.Tensor) -> torch.Tensor:
+        h2 = self.fuse2(torch.cat([self.z1_up(z1), z2], dim=1))
+        h3 = self.fuse3(torch.cat([self.z2_up(h2), z3], dim=1))
+        return self.body(h3)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        z1, z2, z3 = self.split_latent(z)
+        return self.forward_levels(z1, z2, z3)
+
+
+class MultiScaleLatentAutoEnDecoder(nn.Module):
+    """Three-level latent U-Net-style autoencoder with joint-latent interface.
+
+    ``latent_channels`` is the channel count **per level**. The exposed
+    ``latent_channels`` attribute is the joint count ``3 * latent_channels`` so the
+    diffusion denoiser automatically receives the correct ``in_channels``.
+    """
+
+    def __init__(
+        self,
+        latent_channels: int = 1,
+        output_activation: str = "linear",
+        in_channels: int = 3,
+        latent_activation: str = "linear",
+        base_channels: int = 48,
+    ):
+        super().__init__()
+        self.arch = "mslatent3"
+        self.in_channels = int(in_channels)
+        self.level_channels = int(latent_channels)
+        self.latent_channels = self.level_channels * 3
+        self.output_activation = output_activation
+        self.latent_activation = latent_activation
+        self.base_channels = int(base_channels)
+        self.encoder = MultiScaleLatentEncoder(
+            latent_channels=self.level_channels,
+            in_channels=self.in_channels,
+            base_channels=self.base_channels,
+            latent_activation=self.latent_activation,
+        )
+        self.decoder = MultiScaleLatentDecoder(
+            latent_channels=self.level_channels,
+            out_channels=self.in_channels,
+            base_channels=self.base_channels,
+            output_activation=self.output_activation,
+        )
+
+    def encode_levels(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.encoder.encode_levels(x)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.decoder(self.encoder(x))
+
+
 def build_autoencoder(ae_config: dict) -> nn.Module:
-    """Instantiate either legacy ``AutoEnDecoder`` or ``MultiScaleAutoEnDecoder``."""
+    """Instantiate a legacy, MSCAE, or three-level joint-latent autoencoder."""
     arch = str(ae_config.get("arch", "legacy"))
     in_channels = int(ae_config.get("in_channels", 1))
     latent_channels = int(ae_config.get("latent_channels", 1))
@@ -327,4 +492,14 @@ def build_autoencoder(ae_config: dict) -> nn.Module:
             latent_activation=latent_activation,
             base_channels=int(ae_config.get("base_channels", 48)),
         )
-    raise ValueError(f"Unsupported autoencoder arch {arch!r}; expected 'legacy' or 'mscae'")
+    if arch == "mslatent3":
+        return MultiScaleLatentAutoEnDecoder(
+            in_channels=in_channels,
+            latent_channels=latent_channels,
+            output_activation=output_activation,
+            latent_activation=latent_activation,
+            base_channels=int(ae_config.get("base_channels", 48)),
+        )
+    raise ValueError(
+        f"Unsupported autoencoder arch {arch!r}; expected 'legacy', 'mscae', or 'mslatent3'"
+    )
