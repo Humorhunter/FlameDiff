@@ -56,11 +56,14 @@ class SpatialObservation:
         sensor_coords_xy: Sequence[Sequence[int]] | None = None,
         num_channels: int = 1,
         observed_channels: Sequence[int] | None = None,
+        sr_scale: int = SCALE,
     ) -> None:
         if not isinstance(task, str) or task not in {"sensors", "inpaint", "sr"}:
             raise ValueError("task must be one of: sensors, inpaint, sr")
         if isinstance(num_channels, bool) or not isinstance(num_channels, Integral) or num_channels < 1:
             raise ValueError("num_channels must be a positive integer")
+        if isinstance(sr_scale, bool) or not isinstance(sr_scale, Integral) or sr_scale < 1:
+            raise ValueError("sr_scale must be a positive integer")
         self.task = task
         self.num_channels = int(num_channels)
 
@@ -83,7 +86,11 @@ class SpatialObservation:
 
         self.field_shape = (self.num_channels, self.FIELD_SHAPE[1], self.FIELD_SHAPE[2])
         _, self.height, self.width = self.field_shape
-        self.scale = self.SCALE
+        if self.height % int(sr_scale) != 0 or self.width % int(sr_scale) != 0:
+            raise ValueError(
+                f"sr_scale={sr_scale} must evenly divide field dimensions ({self.height}, {self.width})"
+            )
+        self.scale = int(sr_scale)
         self.y0, self.y1, self.x0, self.x1 = self.HOLE_BOUNDS
 
         coords_input = DEFAULT_SENSOR_COORDS_XY if sensor_coords_xy is None else sensor_coords_xy
