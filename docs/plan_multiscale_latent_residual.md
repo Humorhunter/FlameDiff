@@ -164,11 +164,9 @@ diffusion:
 
 ## 4. 训练流程
 
-### 4.1 环境与分支
+### 4.1 分支
 
 ```bash
-cd /villa/huangyt24-srt/FlameDiff
-conda activate FlameDiff
 git switch feature/3level-multiscale-latent-joint-diffusion
 ```
 
@@ -289,7 +287,6 @@ python vit_training.py \
 - **标准化是逐联合通道的**：`latent_mean/std` 长度是 `3C`。
 - **多场任务**：若 `fields=["T","OH","HO2"]` 且每级 `C=3`，联合 latent 为 9 通道，需要相应调整显存和 batch size。
 - **先验证 AE 重建**：如果 3 级 AE 重建仍不理想，再考虑 VAE/感知损失/更强 encoder，而不是继续堆扩散层。
-- **不要复用原计划 B**：本分支不实现残差 base，也不新增 base 网络或残差采样路径。
 
 ---
 
