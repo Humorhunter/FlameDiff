@@ -148,3 +148,59 @@ def test_ae_prior_and_adap_dps_end_to_end(tmp_path: Path, ae_arch: str, prior_ar
         assert proj.shape == (1, c_in, 192, 256) and torch.isfinite(proj).all()
         meas_err = float((op.measure(proj) - obs).abs().max().item())
         assert meas_err < 1e-5, f"{task}({sc}x) projection error too large: {meas_err}"
+
+
+def test_mslatent3_dense_gradients_arbitrary_size_and_collapse_guard():
+    from model.EnDeCoder import build_autoencoder
+
+    ae_cfg = {
+        "arch": "mslatent3",
+        "in_channels": 1,
+        "latent_channels": 1,
+        "base_channels": 16,
+        "latent_activation": "linear",
+        "output_activation": "linear",
+    }
+    model = build_autoencoder(ae_cfg)
+
+    # 1. No GroupNorm(1, 1) bottlenecks anywhere in mslatent3
+    for mod in model.modules():
+        if isinstance(mod, torch.nn.GroupNorm):
+            assert mod.num_channels > 1, f"Found single-channel GroupNorm: {mod}"
+
+    # 2. Exact roundtrip + dense (0% dead-zero) gradients on all 3 joint channels
+    z = torch.randn(2, 3, 48, 64, requires_grad=True)
+    x_hat = model.decoder(z)
+    (grad,) = torch.autograd.grad(x_hat.square().sum(), z)
+    for c in range(3):
+        zero_frac = float((grad[:, c] == 0).float().mean().item())
+        assert zero_frac == 0.0, f"Channel {c} has {zero_frac*100:.2f}% zero gradients"
+
+    # 3. Non-192x256 input support (no hardcoded (12, 16)/(24, 32) shapes)
+    x_small = torch.randn(2, 1, 64, 64)
+    z1, z2, z3 = model.encode_levels(x_small)
+    assert (z1.shape, z2.shape, z3.shape) == ((2, 1, 4, 4), (2, 1, 8, 8), (2, 1, 16, 16))
+    z_joint = model.encoder.join_levels(z1, z2, z3)
+    s1, s2, s3 = model.decoder.split_latent(z_joint)
+    assert torch.allclose(s1, z1, atol=1e-6)
+    assert torch.allclose(s2, z2, atol=1e-6)
+    assert torch.allclose(s3, z3, atol=1e-6)
+    assert model.decoder(z_joint).shape == (2, 1, 64, 64)
+
+    # 4. Native-level latent_reg & latent_tv_loss work cleanly
+    ae_agent = AutoEncoderAgent(
+        ae_config=ae_cfg, fields=("T",), latent_reg_weight=1e-4, latent_tv_weight=1e-4
+    )
+    losses = ae_agent.compute_loss(x_small)
+    assert torch.isfinite(losses["loss"])
+
+    # 5. Collapsed latent channel guard raises RuntimeError in fit_latent_scale
+    flame = FlameAgent(
+        ae_config=ae_cfg,
+        prior_config={"prior_arch": "vit", "d_model": 32, "num_heads": 4, "num_layers": 1},
+        fields=("T",),
+    )
+    collapsed = torch.randn(4, 3, 48, 64)
+    collapsed[:, 0] = 0.0
+    with pytest.raises(RuntimeError, match="collapsed"):
+        flame.fit_latent_scale(collapsed, min_std_check=1e-2)

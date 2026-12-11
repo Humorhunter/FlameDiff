@@ -41,10 +41,10 @@ diffusion:
   timestep_spacing: trailing
   clip_sample: true
   clip_sample_range: 4.0
-  epochs: 80
+  epochs: 200
   max_steps: null
-  batch_size: 16
-  lr: 2.0e-4
+  batch_size: 64
+  lr: 5.0e-5
   ema_decay: 0.999
   grad_clip: 1.0
   cache_latents: true

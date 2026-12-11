@@ -308,13 +308,14 @@ class MultiScaleAutoEnDecoder(nn.Module):
 class MultiScaleLatentEncoder(nn.Module):
     """Three-level latent encoder for joint multi-scale diffusion.
 
-    Produces three latent maps from one image:
+    Extracts three latent maps directly from wide feature pyramid stages
+    (avoiding a 1-channel bottleneck between scales):
 
-    - ``z3``: ``(C, 48, 64)`` fine latent
-    - ``z2``: ``(C, 24, 32)`` medium latent, derived from ``z3``
-    - ``z1``: ``(C, 12, 16)`` coarse latent, derived from ``z2``
+    - ``z3``: ``(C, H/4, W/4)``   (``48x64`` for ``192x256``) fine latent
+    - ``z2``: ``(C, H/8, W/8)``   (``24x32`` for ``192x256``) medium latent
+    - ``z1``: ``(C, H/16, W/16)`` (``12x16`` for ``192x256``) coarse latent
 
-    ``forward`` returns one joint tensor ``(3C, 48, 64)`` so the existing
+    ``forward`` returns one joint tensor ``(3C, H/4, W/4)`` so the existing
     diffusion training/sampling path can treat it exactly like a single latent.
     """
 
@@ -339,16 +340,16 @@ class MultiScaleLatentEncoder(nn.Module):
         c1 = self.base_channels
         c2 = self.base_channels * 2
         self.stem = _MultiScaleBlock(self.in_channels, c1, stride=1)
-        self.down1 = _MultiScaleBlock(c1, c1, stride=2)     # 96 x 128
+        self.down1 = _MultiScaleBlock(c1, c1, stride=2)     # H/2 x W/2 (96 x 128)
         self.mid1 = _MultiScaleBlock(c1, c2, stride=1)
-        self.down2 = _MultiScaleBlock(c2, c2, stride=2)     # 48 x 64
+        self.down2 = _MultiScaleBlock(c2, c2, stride=2)     # H/4 x W/4 (48 x 64)
         self.mid2 = _MultiScaleBlock(c2, c2, stride=1)
+        self.down3 = _MultiScaleBlock(c2, c2, stride=2)     # H/8 x W/8 (24 x 32)
+        self.down4 = _MultiScaleBlock(c2, c2, stride=2)     # H/16 x W/16 (12 x 16)
 
         self.to_z3 = nn.Conv2d(c2, self.level_channels, kernel_size=1)
-        self.down_z3 = _MultiScaleBlock(self.level_channels, self.level_channels, stride=2)
-        self.to_z2 = nn.Conv2d(self.level_channels, self.level_channels, kernel_size=1)
-        self.down_z2 = _MultiScaleBlock(self.level_channels, self.level_channels, stride=2)
-        self.to_z1 = nn.Conv2d(self.level_channels, self.level_channels, kernel_size=1)
+        self.to_z2 = nn.Conv2d(c2, self.level_channels, kernel_size=1)
+        self.to_z1 = nn.Conv2d(c2, self.level_channels, kernel_size=1)
 
     def _activate(self, z: torch.Tensor) -> torch.Tensor:
         return torch.tanh(z) if self.latent_activation == "tanh" else z
@@ -358,11 +359,13 @@ class MultiScaleLatentEncoder(nn.Module):
         h = self.down1(h)
         h = self.mid1(h)
         h = self.down2(h)
-        h = self.mid2(h)
+        h3 = self.mid2(h)
+        h2 = self.down3(h3)
+        h1 = self.down4(h2)
 
-        z3 = self._activate(self.to_z3(h))
-        z2 = self._activate(self.to_z2(self.down_z3(z3)))
-        z1 = self._activate(self.to_z1(self.down_z2(z2)))
+        z3 = self._activate(self.to_z3(h3))
+        z2 = self._activate(self.to_z2(h2))
+        z1 = self._activate(self.to_z1(h1))
         return z1, z2, z3
 
     @staticmethod
@@ -376,7 +379,13 @@ class MultiScaleLatentEncoder(nn.Module):
 
 
 class MultiScaleLatentDecoder(nn.Module):
-    """Decoder for a joint three-level latent tensor ``(3C, 48, 64)``."""
+    """Decoder for a joint three-level latent tensor ``(3C, H/4, W/4)``.
+
+    Uses exact average pooling to recover ``(z1, z2, z3)`` from the joint tensor
+    (preserving dense, uniform Adap-DPS gradients across all replicated pixels and
+    supporting any spatial size divisible by 4), then lifts and fuses all three
+    levels in full ``c2`` feature width before upsampling to ``(out_channels, H, W)``.
+    """
 
     def __init__(
         self,
@@ -388,6 +397,8 @@ class MultiScaleLatentDecoder(nn.Module):
         super().__init__()
         if latent_channels < 1 or out_channels < 1:
             raise ValueError("latent_channels and out_channels must be positive integers")
+        if output_activation not in ("relu", "linear"):
+            raise ValueError("output_activation must be 'relu' or 'linear'")
         self.level_channels = int(latent_channels)
         self.latent_channels = self.level_channels * 3
         self.out_channels = int(out_channels)
@@ -395,31 +406,65 @@ class MultiScaleLatentDecoder(nn.Module):
         self.base_channels = int(base_channels)
         self.output_activation = output_activation
 
-        self.z1_up = _SubpixelUpsample(self.level_channels, self.level_channels)  # 12 -> 24
-        self.fuse2 = _MultiScaleBlock(self.level_channels * 2, self.level_channels, stride=1)
-        self.z2_up = _SubpixelUpsample(self.level_channels, self.level_channels)  # 24 -> 48
-        self.fuse3 = _MultiScaleBlock(self.level_channels * 2, self.level_channels, stride=1)
-        self.body = MultiScaleDecoder(
-            latent_channels=self.level_channels,
-            out_channels=self.out_channels,
-            base_channels=self.base_channels,
-            output_activation=self.output_activation,
+        c1 = self.base_channels
+        c2 = self.base_channels * 2
+
+        self.from_z1 = nn.Sequential(
+            nn.Conv2d(self.level_channels, c2, kernel_size=1),
+            _gn(c2),
+            nn.SiLU(),
         )
+        self.from_z2 = nn.Sequential(
+            nn.Conv2d(self.level_channels, c2, kernel_size=1),
+            _gn(c2),
+            nn.SiLU(),
+        )
+        self.from_z3 = nn.Sequential(
+            nn.Conv2d(self.level_channels, c2, kernel_size=1),
+            _gn(c2),
+            nn.SiLU(),
+        )
+
+        self.z1_up = _SubpixelUpsample(c2, c2)               # H/16 -> H/8
+        self.fuse2 = _MultiScaleBlock(c2 * 2, c2, stride=1)
+        self.z2_up = _SubpixelUpsample(c2, c2)               # H/8 -> H/4
+        self.fuse3 = _MultiScaleBlock(c2 * 2, c2, stride=1)
+
+        self.up1 = _SubpixelUpsample(c2, c1)                 # H/4 -> H/2
+        self.mid2 = _MultiScaleBlock(c1, c1, stride=1)
+        self.up2 = _SubpixelUpsample(c1, c1)                 # H/2 -> H
+        self.refine = _MultiScaleBlock(c1, c1, stride=1)
+        self.out_conv = nn.Conv2d(c1, self.out_channels, kernel_size=3, padding=1)
 
     def split_latent(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if z.shape[1] != self.latent_channels:
             raise ValueError(
                 f"Expected joint latent with {self.latent_channels} channels, got {z.shape[1]}"
             )
+        h, w = z.shape[-2:]
+        if h % 4 != 0 or w % 4 != 0:
+            raise ValueError(
+                f"Joint latent spatial dimensions must be divisible by 4, got {(h, w)}"
+            )
         z1u, z2u, z3 = torch.split(z, self.level_channels, dim=1)
-        z1 = F.interpolate(z1u, size=(12, 16), mode="nearest")
-        z2 = F.interpolate(z2u, size=(24, 32), mode="nearest")
+        z1 = F.avg_pool2d(z1u, kernel_size=4, stride=4)
+        z2 = F.avg_pool2d(z2u, kernel_size=2, stride=2)
         return z1, z2, z3
 
     def forward_levels(self, z1: torch.Tensor, z2: torch.Tensor, z3: torch.Tensor) -> torch.Tensor:
-        h2 = self.fuse2(torch.cat([self.z1_up(z1), z2], dim=1))
-        h3 = self.fuse3(torch.cat([self.z2_up(h2), z3], dim=1))
-        return self.body(h3)
+        f1 = self.from_z1(z1)
+        f2 = self.from_z2(z2)
+        f3 = self.from_z3(z3)
+        h2 = self.fuse2(torch.cat([self.z1_up(f1), f2], dim=1))
+        h3 = self.fuse3(torch.cat([self.z2_up(h2), f3], dim=1))
+        h = self.up1(h3)
+        h = self.mid2(h)
+        h = self.up2(h)
+        h = self.refine(h)
+        out = self.out_conv(h)
+        if self.output_activation == "relu":
+            out = F.relu(out)
+        return out
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         z1, z2, z3 = self.split_latent(z)

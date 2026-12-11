@@ -83,17 +83,29 @@ class AutoEncoderAgent(nn.Module):
         return self.model(x)
 
     def compute_loss(self, batch: torch.Tensor) -> Dict[str, torch.Tensor]:
-        z = self.model.encoder(batch)
-        pred = self.model.decoder(z)
+        levels = self.model.encode_levels(batch) if hasattr(self.model, "encode_levels") else None
+        if levels is not None:
+            pred = self.model.decoder.forward_levels(*levels)
+        else:
+            z = self.model.encoder(batch)
+            pred = self.model.decoder(z)
         w = self.channel_weights.to(device=batch.device, dtype=batch.dtype).view(1, -1, 1, 1)
         mse = ((pred - batch).square() * w).mean()
         total = mse
         if self.grad_loss_weight > 0.0:
             total = total + self.grad_loss_weight * gradient_l1_loss(pred, batch, self.channel_weights.to(batch.device, batch.dtype))
         if self.latent_reg_weight > 0.0:
-            total = total + self.latent_reg_weight * z.square().mean()
+            if levels is not None:
+                reg = sum(lv.square().mean() for lv in levels) / len(levels)
+            else:
+                reg = z.square().mean()
+            total = total + self.latent_reg_weight * reg
         if self.latent_tv_weight > 0.0:
-            total = total + self.latent_tv_weight * latent_tv_loss(z)
+            if levels is not None:
+                tv = sum(latent_tv_loss(lv) for lv in levels) / len(levels)
+            else:
+                tv = latent_tv_loss(z)
+            total = total + self.latent_tv_weight * tv
         return {"loss": total, "mse": mse.detach()}
 
     def save_checkpoint(

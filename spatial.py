@@ -272,12 +272,7 @@ def train(args):
             raise ValueError("--ae-latent-tv-weight must be finite and non-negative")
 
         model = build_autoencoder(ae_config).to(device)
-        if ae_arch == "legacy":
-            out_head = model.decoder.conv8
-        elif ae_arch == "mslatent3":
-            out_head = model.decoder.body.out_conv
-        else:
-            out_head = model.decoder.out_conv
+        out_head = model.decoder.conv8 if ae_arch == "legacy" else model.decoder.out_conv
         if ae_config["output_activation"] == "relu":
             torch.nn.init.zeros_(out_head.weight)
             torch.nn.init.constant_(out_head.bias, 0.5)
@@ -306,8 +301,12 @@ def train(args):
         )
 
         def loss(target, generator=None):
-            latent = model.encoder(target)
-            prediction = model.decoder(latent)
+            levels = model.encode_levels(target) if hasattr(model, "encode_levels") else None
+            if levels is not None:
+                prediction = model.decoder.forward_levels(*levels)
+            else:
+                latent = model.encoder(target)
+                prediction = model.decoder(latent)
             value = _weighted_pixel_loss(
                 prediction, target, loss_kind=loss_kind, channel_weights=channel_weights
             )
@@ -316,9 +315,19 @@ def train(args):
                     prediction, target, channel_weights=channel_weights
                 )
             if latent_reg > 0.0:
-                value = value + latent_reg * latent.square().mean()
+                reg = (
+                    sum(lv.square().mean() for lv in levels) / len(levels)
+                    if levels is not None
+                    else latent.square().mean()
+                )
+                value = value + latent_reg * reg
             if latent_tv_weight > 0.0:
-                value = value + latent_tv_weight * _latent_tv_loss(latent)
+                tv = (
+                    sum(_latent_tv_loss(lv) for lv in levels) / len(levels)
+                    if levels is not None
+                    else _latent_tv_loss(latent)
+                )
+                value = value + latent_tv_weight * tv
             return value
 
     elif args.stage == "prior":

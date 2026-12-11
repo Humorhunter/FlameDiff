@@ -83,10 +83,9 @@ z_joint: (B, 3C, 48, 64)
 
 ```text
 x
-→ Encoder stem/down1/mid1/down2/mid2
-→ z3 (C,48,64)
-→ down → z2 (C,24,32)
-→ down → z1 (C,12,16)
+→ Encoder stem/down1/mid1/down2/mid2 → h3 (c2,48,64) ─► to_z3 → z3 (C,48,64)
+  └─► down3 → h2 (c2,24,32) ─► to_z2 → z2 (C,24,32)
+        └─► down4 → h1 (c2,12,16) ─► to_z1 → z1 (C,12,16)
 → joint = concat(up(z1), up(z2), z3)   # 3C,48,64
 ```
 
@@ -94,10 +93,11 @@ x
 
 ```text
 joint (3C,48,64)
-→ split z1,z2,z3
-→ up(z1)+z2 → fuse2 → h2 (C,24,32)
-→ up(h2)+z3 → fuse3 → h3 (C,48,64)
-→ MultiScaleDecoder → x̂ (B,in_channels,192,256)
+→ split via avg_pool2d(4) / avg_pool2d(2) → z1,z2,z3（全像素均匀反传梯度）
+→ from_z1/z2/z3 升维至 c2 宽特征通道
+→ up(f1)+f2 → fuse2 → h2 (c2,24,32)
+→ up(h2)+f3 → fuse3 → h3 (c2,48,64)
+→ up1/mid2/up2/refine/out_conv → x̂ (B,in_channels,192,256)
 ```
 
 ### 3.2 `training/FlameAgent.py`
@@ -129,7 +129,7 @@ joint_latent_channels = 3C
 
 - `--ae-arch` 增加 `mslatent3`。
 - `mslatent3` 使用 `base_channels` 配置。
-- AE 输出层初始化定位到 `model.decoder.body.out_conv`。
+- AE 输出层初始化定位到 `model.decoder.out_conv`；`latent_reg` / `latent_tv` 均按原始分辨率三级 `(z1, z2, z3)` 等权计算。
 
 ### 3.5 配置
 

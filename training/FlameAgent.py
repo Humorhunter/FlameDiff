@@ -130,10 +130,28 @@ class FlameAgent(nn.Module):
         self.register_buffer("latent_std", torch.ones(1, self.latent_channels, 1, 1))
 
     @torch.no_grad()
-    def fit_latent_scale(self, raw_latents: torch.Tensor) -> tuple[list[float], list[float]]:
-        """Fit per-channel (mean, std) strictly on training latents [N, C_lat, 48, 64]."""
-        mean = raw_latents.mean(dim=(0, 2, 3), keepdim=True).to(dtype=torch.float32)
-        std = raw_latents.std(dim=(0, 2, 3), keepdim=True).clamp_min(1e-5).to(dtype=torch.float32)
+    def fit_latent_scale(
+        self,
+        raw_latents: torch.Tensor,
+        *,
+        min_std_check: float = 0.0,
+    ) -> tuple[list[float], list[float]]:
+        """Fit per-channel (mean, std) strictly on training latents [N, C_lat, H_lat, W_lat].
+
+        If ``min_std_check > 0``, raises RuntimeError when any latent channel has
+        raw std below ``min_std_check`` (preventing collapsed channels from being
+        amplified into noise during standardization).
+        """
+        z64 = raw_latents.to(dtype=torch.float64)
+        mean = z64.mean(dim=(0, 2, 3), keepdim=True).to(dtype=torch.float32)
+        raw_std = z64.var(dim=(0, 2, 3), unbiased=False, keepdim=True).sqrt()
+        raw_std_list = [float(x) for x in raw_std.flatten().tolist()]
+        if min_std_check > 0.0 and min(raw_std_list) < float(min_std_check):
+            raise RuntimeError(
+                f"Refusing to train prior: collapsed AE latent channel detected "
+                f"(std={raw_std_list}, threshold={min_std_check})"
+            )
+        std = raw_std.clamp_min(1e-5).to(dtype=torch.float32)
         self.latent_mean.copy_(mean.to(self.latent_mean.device))
         self.latent_std.copy_(std.to(self.latent_std.device))
         return mean.flatten().tolist(), std.flatten().tolist()
@@ -314,6 +332,7 @@ class FlameAgent(nn.Module):
         global_step: int,
         val_loss: float,
         split_config: Optional[Dict[str, Any]] = None,
+        optimizer_state: Optional[Dict[str, Any]] = None,
     ) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -338,6 +357,8 @@ class FlameAgent(nn.Module):
             "weights": {k: v.detach().cpu() for k, v in self.ema_denoiser.state_dict().items()},
             "raw_weights": {k: v.detach().cpu() for k, v in self.denoiser.state_dict().items()},
         }
+        if optimizer_state is not None:
+            payload["optimizer_state"] = optimizer_state
         torch.save(payload, path)
 
     @classmethod

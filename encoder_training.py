@@ -81,6 +81,8 @@ def main() -> None:
         "latent_activation": str(ae_cfg.get("latent_activation", "linear")),
         "output_activation": str(ae_cfg.get("output_activation", "linear")),
     }
+    if model_ae_cfg["arch"] in ("mscae", "mslatent3"):
+        model_ae_cfg["base_channels"] = int(ae_cfg.get("base_channels", 48))
     agent = AutoEncoderAgent(
         ae_config=model_ae_cfg,
         fields=fields,
