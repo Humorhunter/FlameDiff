@@ -313,14 +313,18 @@ MMPS：      方向 = 线性系统解出的 score，长度 = 由解决定
 
 ### 6.4 代码对应
 
-当前 `spatial_mmps_sampler.py` 里的 `guidance_mode="dps"` 实际实现的是 **Adaptive Normalized DPS**，注释引用了 Wu et al. 2025 的自适应归一化公式：
+在当前 `main` 分支中，原生 **Adaptive Normalized DPS**（Wu et al., *Combust. Flame* 282, 2025）直接实现于 `training/FlameAgent.py` 的 `FlameAgent.sample_adap_dps` 并由 `inference.py` 调用（`grad` 为残差平方损失 `0.5 * ||y - A(D(z0_hat))||^2` 对 `z_t` 的梯度）：
 
 ```python
-score = -(dps_weight * eps_norm / grad_norm / sqrt(1 - alpha_bar)) * grad
+step_dir = (float(dps_weight) * eps_n / grad_n.clamp_min(1e-12)) * grad_d
+eps_cond = eps_d + step_dir
+z = sched.step(eps_cond, int(t), zc.detach()).prev_sample
 ```
+
+（历史归档分支 `archive/experiments-20261126` 中对应的实现位于 `spatial_mmps_sampler.py` 的 `guidance_mode="dps"`；`Adap-W-MMPS` 同样保留在该归档分支，用于在多物理场反演时对 MMPS 增加自适应步长与通道白化。）
 
 所以：
 
 - 论文/文档里说“DPS”，通常指固定强度的原始 DPS；
-- 本项目当前 `--guidance-mode dps` 指的是 Adap-DPS；
-- `Adap-W-MMPS` 则是把同样的自适应思想用到 MMPS 上，并加通道白化。
+- 本项目主线 `inference.py` 及历史 `--guidance-mode dps` 实际使用的均是 Adap-DPS；
+- `Adap-W-MMPS` 则是把同样的自适应思想用到 MMPS 上，并加通道白化（见归档 v2/v3 实验分支）。
