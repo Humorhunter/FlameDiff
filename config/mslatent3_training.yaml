@@ -22,7 +22,7 @@ autoencoder:
   latent_activation: linear
   output_activation: linear
   base_channels: 48
-  epochs: 80
+  epochs: 800
   batch_size: 16
   lr: 3.0e-4
   grad_loss_weight: 0.05
@@ -41,7 +41,7 @@ diffusion:
   timestep_spacing: trailing
   clip_sample: true
   clip_sample_range: 4.0
-  epochs: 200
+  epochs: 3000
   max_steps: null
   batch_size: 64
   lr: 5.0e-5

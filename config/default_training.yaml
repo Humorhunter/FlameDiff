@@ -26,7 +26,7 @@ autoencoder:
   latent_activation: linear  # linear (required for N(0,1) standardization + Adap-DPS) | tanh
   output_activation: linear  # linear (eliminates dead-ReLU saturation) | relu
   init_ckpt: null            # Optional AE state_dict to initialize from, e.g. weights/EnDecoder_new.ckpt
-  epochs: 80
+  epochs: 800
   batch_size: 16
   lr: 3.0e-4
   grad_loss_weight: 0.05   # Finite-difference gradient L1 for sharp flame fronts
@@ -47,7 +47,7 @@ diffusion:
   timestep_spacing: trailing
   clip_sample: true
   clip_sample_range: 4.0            # Safe bound in N(0,1)-standardized latent space
-  epochs: 80
+  epochs: 3000
   max_steps: null                   # Optional hard step budget (e.g. 15000)
   batch_size: 16
   lr: 2.0e-4
