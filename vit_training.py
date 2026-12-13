@@ -118,7 +118,7 @@ def main() -> None:
     t_enc = perf_counter()
     raw_train_z = encode_dataset_to_ram(agent.autoendecoder, train_ds, batch_size=batch_size, device=device)
     raw_val_z = encode_dataset_to_ram(agent.autoendecoder, val_ds, batch_size=batch_size, device=device)
-    lat_mean, lat_std = agent.fit_latent_scale(raw_train_z)
+    lat_mean, lat_std = agent.fit_latent_scale(raw_train_z, min_std_check=1e-2)
     print(
         f"[Prior] Encoded latents in {perf_counter() - t_enc:.1f}s | "
         f"train={tuple(raw_train_z.shape)} val={tuple(raw_val_z.shape)} | "
@@ -169,8 +169,24 @@ def main() -> None:
     history = []
     if args.resume:
         r_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        if r_ckpt.get("ae_config") != agent.ae_config:
+            raise ValueError(
+                f"Resume checkpoint ae_config mismatch: checkpoint={r_ckpt.get('ae_config')} "
+                f"vs current={agent.ae_config}"
+            )
+        if list(r_ckpt.get("fields", [])) != list(fields):
+            raise ValueError(
+                f"Resume checkpoint fields mismatch: checkpoint={r_ckpt.get('fields')} vs current={list(fields)}"
+            )
+        if r_ckpt.get("prior_config", {}).get("prior_arch") != prior_config["prior_arch"]:
+            raise ValueError(
+                f"Resume checkpoint prior_arch mismatch: checkpoint={r_ckpt.get('prior_config', {}).get('prior_arch')} "
+                f"vs current={prior_config['prior_arch']}"
+            )
         agent.ema_denoiser.load_state_dict(r_ckpt["weights"], strict=True)
         agent.denoiser.load_state_dict(r_ckpt.get("raw_weights", r_ckpt["weights"]), strict=True)
+        if "optimizer_state" in r_ckpt:
+            opt.load_state_dict(r_ckpt["optimizer_state"])
         start_epoch = int(r_ckpt.get("epoch", 0)) + 1
         global_step = int(r_ckpt.get("global_step", (start_epoch - 1) * len(train_loader)))
         best_pt = out_dir / "best.pt"
@@ -182,7 +198,8 @@ def main() -> None:
             sched.step()
         print(
             f"[Prior] Resumed from {args.resume} at epoch={start_epoch - 1} step={global_step} "
-            f"(existing best_val={best_val:.6f}, lr={sched.get_last_lr()[0]:.3e})",
+            f"(existing best_val={best_val:.6f}, lr={sched.get_last_lr()[0]:.3e}, "
+            f"opt_restored={'optimizer_state' in r_ckpt})",
             flush=True,
         )
     t0 = perf_counter()
@@ -253,6 +270,7 @@ def main() -> None:
                 global_step=global_step,
                 val_loss=va_loss,
                 split_config=split_config,
+                optimizer_state=opt.state_dict(),
             )
         if save_every > 0 and ep % save_every == 0:
             agent.save_checkpoint(
@@ -261,6 +279,7 @@ def main() -> None:
                 global_step=global_step,
                 val_loss=va_loss,
                 split_config=split_config,
+                optimizer_state=opt.state_dict(),
             )
 
         if ep == 1 or ep == epochs or ep % max(1, min(10, save_every)) == 0 or (max_steps is not None and global_step >= max_steps):
@@ -279,6 +298,7 @@ def main() -> None:
         global_step=global_step,
         val_loss=va_loss,
         split_config=split_config,
+        optimizer_state=opt.state_dict(),
     )
     (out_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     print(f"[Prior] Done. Best checkpoint saved to {out_dir / 'best.pt'} (val_loss={best_val:.6f})", flush=True)

@@ -111,6 +111,8 @@ def main() -> None:
         "latent_activation": str(ae_cfg.get("latent_activation", "linear")),
         "output_activation": str(ae_cfg.get("output_activation", "linear")),
     }
+    if model_ae_cfg["arch"] in ("mscae", "mslatent3"):
+        model_ae_cfg["base_channels"] = int(ae_cfg.get("base_channels", 48))
     agent = AutoEncoderAgent(
         ae_config=model_ae_cfg,
         fields=fields,
@@ -148,9 +150,10 @@ def main() -> None:
     }
 
     n_params = sum(p.numel() for p in agent.model.parameters())
+    joint_lat = int(getattr(agent.model, "latent_channels", model_ae_cfg["latent_channels"]))
     print(
         f"[AE] device={device} arch={model_ae_cfg['arch']} fields={fields} "
-        f"lat_ch={model_ae_cfg['latent_channels']} params={n_params/1e6:.2f}M "
+        f"lat_ch={model_ae_cfg['latent_channels']} joint_lat_ch={joint_lat} params={n_params/1e6:.2f}M "
         f"train={len(train_ds)} val={len(val_ds)} epochs={epochs}",
         flush=True,
     )

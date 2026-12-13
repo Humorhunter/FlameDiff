@@ -257,7 +257,7 @@ def train(args):
             "output_activation": args.ae_output_activation,
             "latent_activation": getattr(args, "ae_latent_activation", "tanh"),
         }
-        if ae_arch == "mscae":
+        if ae_arch in ("mscae", "mslatent3"):
             ae_config["base_channels"] = int(getattr(args, "ae_base_channels", 48))
         grad_weight = float(args.ae_grad_weight)
         latent_reg = float(getattr(args, "ae_latent_reg", 0.0))
@@ -301,8 +301,12 @@ def train(args):
         )
 
         def loss(target, generator=None):
-            latent = model.encoder(target)
-            prediction = model.decoder(latent)
+            levels = model.encode_levels(target) if hasattr(model, "encode_levels") else None
+            if levels is not None:
+                prediction = model.decoder.forward_levels(*levels)
+            else:
+                latent = model.encoder(target)
+                prediction = model.decoder(latent)
             value = _weighted_pixel_loss(
                 prediction, target, loss_kind=loss_kind, channel_weights=channel_weights
             )
@@ -311,9 +315,19 @@ def train(args):
                     prediction, target, channel_weights=channel_weights
                 )
             if latent_reg > 0.0:
-                value = value + latent_reg * latent.square().mean()
+                reg = (
+                    sum(lv.square().mean() for lv in levels) / len(levels)
+                    if levels is not None
+                    else latent.square().mean()
+                )
+                value = value + latent_reg * reg
             if latent_tv_weight > 0.0:
-                value = value + latent_tv_weight * _latent_tv_loss(latent)
+                tv = (
+                    sum(_latent_tv_loss(lv) for lv in levels) / len(levels)
+                    if levels is not None
+                    else _latent_tv_loss(latent)
+                )
+                value = value + latent_tv_weight * tv
             return value
 
     elif args.stage == "prior":
@@ -767,12 +781,12 @@ def main():
     training.add_argument("--learning-rate", type=float)
     training.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant",
                           help="Learning-rate schedule")
-    training.add_argument("--ae-arch", choices=("legacy", "mscae"), default="legacy",
-                          help="Autoencoder architecture (mscae = parallel 3/5/7 multiscale + PixelShuffle)")
+    training.add_argument("--ae-arch", choices=("legacy", "mscae", "mslatent3"), default="legacy",
+                          help="Autoencoder architecture (mscae = multiscale conv; mslatent3 = 3-level joint latent)")
     training.add_argument("--ae-base-channels", default=48, type=positive_int,
-                          help="Base channel width for --ae-arch mscae")
+                          help="Base channel width for --ae-arch mscae/mslatent3")
     training.add_argument("--latent-channels", default=1, type=positive_int,
-                          help="Autoencoder latent channel count (default 1)")
+                          help="Autoencoder latent channel count per level (mslatent3 uses 3x joint channels; default 1)")
     training.add_argument("--ae-output-activation", choices=("relu", "linear"), default="relu",
                           help="Autoencoder decoder output activation (linear removes dead-ReLU zones)")
     training.add_argument("--ae-latent-activation", choices=("tanh", "linear"), default="tanh",
