@@ -19,7 +19,7 @@
 
 | 项目 | 旧 AE | AE800-linear |
 |---|---|---|
-| checkpoint | `weights/EnDecoder_new.ckpt` | `outputs/flamediff_AE800_linear/autoencoder/best.pt` |
+| checkpoint | `weights/EnDecoder_new.ckpt` | `weights/autoencoder_best_ep791.pt` (Git LFS) |
 | 架构 | legacy `AutoEnDecoder` | legacy `AutoEnDecoder` |
 | latent / output activation | tanh / relu | linear / linear |
 | 训练轮数 | 旧阶段一 ckpt（epoch 39） | 791/800 best |
@@ -32,6 +32,7 @@
 - PSNR 和 SSIM 在 normalized `[0,1]` 域计算。
 - 旧 AE 和 AE800-linear 的 latent activation 不同；AE800-linear 的 latent std 较低，但阶段二 `FlameAgent` 会在训练 latent 上重新做逐通道 N(0,1) 标准化，因此不影响阶段二。
 - 原始评测结果在 `outputs/ae_compare/`，该目录被 git ignore。
+- AE800-linear best 已用 Git LFS 上传到 `weights/autoencoder_best_ep791.pt`。
 
 ## Test full：1350 帧对比
 
@@ -102,7 +103,7 @@ python -u eval_autoencoder.py \
   --out-dir outputs/ae_compare/old_test_full --no-preview
 
 python -u eval_autoencoder.py \
-  --ckpt outputs/flamediff_AE800_linear/autoencoder/best.pt \
+  --ckpt weights/autoencoder_best_ep791.pt \
   --data-root dataset/H2_Tco_jet_flames_3fields/9cases_slice_5_200_192_256 \
   --split test --panel all --device cuda --batch-size 32 \
   --out-dir outputs/ae_compare/new_test_full --no-preview
@@ -112,6 +113,6 @@ test9、val、train 仅需替换 `--split`、`--panel` 和 `--out-dir`。
 
 ## 建议
 
-- 阶段二使用 `outputs/flamediff_AE800_linear/autoencoder/best.pt`。
+- 阶段二使用 `weights/autoencoder_best_ep791.pt`。
 - 不建议使用 `last.pt`；虽然差距很小，但 `best.pt` 是 val MSE 最优。
 - 当前 AE 的 T 重建已优于旧 AE，建议直接进入阶段二训练，不再继续把 AE 从 800 轮往上堆。
