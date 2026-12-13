@@ -57,5 +57,8 @@ python eval_autoencoder.py \
   --split test \
   --panel all
 
+---
+
+train AE800:
 
   python encoder_training.py   --config config/default_training.yaml   --set exp_name=flamediff_AE800_tanhrelu   --set autoencoder.epochs=800   --set autoencoder.latent_activation=tanh   --set autoencoder.output_activation=relu --set cache_path=dataset/H2_Tco_jet_flames_3fields/9cases_slice_5_200_192_256

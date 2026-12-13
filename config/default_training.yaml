@@ -25,6 +25,7 @@ autoencoder:
   latent_channels: 1       # Recommend >= len(data.fields) (e.g. 1 or 2 for T; 2 or 3 for 3-field)
   latent_activation: linear  # linear (required for N(0,1) standardization + Adap-DPS) | tanh
   output_activation: linear  # linear (eliminates dead-ReLU saturation) | relu
+  init_ckpt: null            # Optional AE state_dict to initialize from, e.g. weights/EnDecoder_new.ckpt
   epochs: 80
   batch_size: 16
   lr: 3.0e-4

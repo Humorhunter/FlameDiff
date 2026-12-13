@@ -22,6 +22,36 @@ from training.EnDecoderAgent import AutoEncoderAgent
 from training.config_utils import cuda_amp_config, load_config, resolve_device, seed_everything
 
 
+def _load_ae_init_state(agent: AutoEncoderAgent, path: Path) -> int:
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(payload, dict) and "weights" in payload:
+        state = payload["weights"]
+    elif isinstance(payload, dict) and "state_dict" in payload:
+        state = payload["state_dict"]
+    else:
+        state = payload
+    if not isinstance(state, dict) or not state:
+        raise ValueError(f"Expected a non-empty AE state_dict in {path}")
+
+    normalized = {}
+    for key, value in state.items():
+        if not torch.is_tensor(value):
+            continue
+        for prefix in ("_model.", "autoendecoder.", "model."):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+                break
+        normalized[key] = value
+
+    target = agent.model.state_dict()
+    filtered = {k: v for k, v in normalized.items() if k in target}
+    missing = sorted(set(target) - set(filtered))
+    if missing:
+        raise RuntimeError(f"AE init checkpoint {path} is missing {len(missing)} tensors, e.g. {missing[:3]}")
+    agent.model.load_state_dict(filtered, strict=True)
+    return len(filtered)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train canonical FlameDiff AutoEncoder (Stage 1).")
     parser.add_argument("--config", default="config/default_training.yaml", help="Path to YAML config.")
@@ -91,6 +121,16 @@ def main() -> None:
         latent_tv_weight=float(ae_cfg.get("latent_tv_weight", 0.0)),
     ).to(device)
 
+    init_ckpt = ae_cfg.get("init_ckpt")
+    if init_ckpt:
+        init_path = Path(str(init_ckpt)).expanduser()
+        if not init_path.is_absolute():
+            init_path = Path.cwd() / init_path
+        if not init_path.is_file():
+            raise FileNotFoundError(f"autoencoder.init_ckpt not found: {init_path}")
+        loaded = _load_ae_init_state(agent, init_path)
+        print(f"[AE] init_ckpt={init_path} loaded={loaded} tensors", flush=True)
+
     epochs = int(ae_cfg.get("epochs", 80))
     lr = float(ae_cfg.get("lr", 3e-4))
     save_every = int(ae_cfg.get("save_every", 20))
@@ -114,6 +154,17 @@ def main() -> None:
         f"train={len(train_ds)} val={len(val_ds)} epochs={epochs}",
         flush=True,
     )
+
+    if model_ae_cfg["output_activation"] == "relu":
+        with torch.no_grad():
+            probe = next(iter(train_loader)).to(device, non_blocking=True)
+            probe_out = agent.model(probe)
+        if float(probe_out.abs().max().item()) == 0.0:
+            raise RuntimeError(
+                "Dead ReLU at initialization: the decoder output is all zero, so gradients are zero. "
+                "Use --set autoencoder.output_activation=linear, or initialize from a trained AE via "
+                "--set autoencoder.init_ckpt=weights/EnDecoder_new.ckpt."
+            )
 
     best_val = float("inf")
     history = []
