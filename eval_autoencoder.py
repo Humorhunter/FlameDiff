@@ -456,7 +456,10 @@ def main() -> None:
     records: list[dict[str, Any]] = []
     gt_all: list[np.ndarray] = []
     pred_all: list[np.ndarray] = []
-    latent_sum = torch.zeros(int(ae_config.get("latent_channels", 1)), dtype=torch.float64)
+    latent_channels = int(
+        getattr(model, "latent_channels", ae_config.get("latent_channels", 1))
+    )
+    latent_sum = torch.zeros(latent_channels, dtype=torch.float64)
     latent_sq = torch.zeros_like(latent_sum)
     latent_min = torch.full_like(latent_sum, float("inf"))
     latent_max = torch.full_like(latent_sum, float("-inf"))
