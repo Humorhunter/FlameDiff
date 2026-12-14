@@ -27,7 +27,7 @@
 
 | 项目 | 旧 AE | AE800-linear | mslatent3 AE |
 |---|---|---|---|
-| checkpoint | `weights/EnDecoder_new.ckpt` | `weights/autoencoder_best_ep791.pt` (Git LFS) | `outputs/flamediff_mslatent3/autoencoder/best.pt` (local) |
+| checkpoint | `weights/EnDecoder_new.ckpt` | `weights/autoencoder_best_ep791.pt` (Git LFS) | `weights/autoencoder_mslatent3_best_ep664.pt` (Git LFS) |
 | 架构 | legacy `AutoEnDecoder` | legacy `AutoEnDecoder` | `MultiScaleLatentAutoEnDecoder` |
 | latent / output activation | tanh / relu | linear / linear | linear / linear |
 | latent 结构 | 单通道 | 单通道 | 三级 joint latent，3 通道 |
@@ -121,7 +121,7 @@ python -u eval_autoencoder.py \
   --out-dir outputs/ae_compare/new_test_full --no-preview
 
 python -u eval_autoencoder.py \
-  --ckpt outputs/flamediff_mslatent3/autoencoder/best.pt \
+  --ckpt weights/autoencoder_mslatent3_best_ep664.pt \
   --data-root "$DATA" --split test --panel all --device cuda \
   --out-dir outputs/ae_compare/mslatent3_test_full --no-preview
 ```
@@ -130,7 +130,7 @@ test9、val、train 仅需替换 `--split`、`--panel` 和 `--out-dir`。
 
 ## 建议
 
-- 阶段二使用 mslatent3 的 `outputs/flamediff_mslatent3/autoencoder/best.pt`。
+- 阶段二使用 mslatent3 的 `weights/autoencoder_mslatent3_best_ep664.pt`。
 - 不要使用 mslatent3 的 `last.pt`；最后 100+ epoch 的 val MSE 明显变差。
-- 如果要在仓库/Release 中共享 mslatent3 AE，建议同样用 Git LFS 上传
-  `outputs/flamediff_mslatent3/autoencoder/best.pt`，当前报告里仍是本地路径。
+- mslatent3 AE best 已作为 Git LFS 上传，路径为
+  `weights/autoencoder_mslatent3_best_ep664.pt`。
