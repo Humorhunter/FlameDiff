@@ -189,6 +189,10 @@ def main() -> None:
             opt.load_state_dict(r_ckpt["optimizer_state"])
         start_epoch = int(r_ckpt.get("epoch", 0)) + 1
         global_step = int(r_ckpt.get("global_step", (start_epoch - 1) * len(train_loader)))
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+            pg["initial_lr"] = lr
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, total_steps), eta_min=lr * 0.01)
         best_pt = out_dir / "best.pt"
         if best_pt.is_file():
             best_val = float(torch.load(best_pt, map_location="cpu", weights_only=False).get("val_loss", float("inf")))
