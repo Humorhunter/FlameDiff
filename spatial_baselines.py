@@ -1,7 +1,10 @@
 """Single-frame spatial reconstruction baselines for FlameDiff."""
 
-from typing import Any
+from typing import Any, Sequence
 
+import numpy as np
+from scipy.ndimage import distance_transform_edt
+from scipy.spatial import cKDTree
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -26,22 +29,119 @@ class _DoubleConv(nn.Module):
         return self.layers(x)
 
 
-class SpatialUNet(nn.Module):
-    """U-Net baseline for central inpainting or spatial super-resolution.
+def voronoi_interpolate(
+    sensor_values: torch.Tensor,
+    sensor_coords_xy: Sequence[Sequence[int]],
+    *,
+    height: int = 192,
+    width: int = 256,
+) -> torch.Tensor:
+    """Nearest-neighbor (Voronoi tessellation) gridding from sparse sensor observations.
 
-    Inputs and outputs use normalized single-channel tensors shaped ``[B,1,H,W]``.
+    Accepts ``sensor_values`` of shape ``[B, K]`` or ``[B, C, K]`` and returns ``[B, C, H, W]``
+    on the same device and dtype.
+    """
+    if sensor_values.ndim == 2:
+        vals = sensor_values.unsqueeze(1)
+    elif sensor_values.ndim == 3:
+        vals = sensor_values
+    else:
+        raise ValueError(f"sensor_values must have shape [B, K] or [B, C, K]; got {tuple(sensor_values.shape)}")
+    coords = np.asarray(sensor_coords_xy, dtype=np.float64)
+    if coords.ndim != 2 or coords.shape[1] != 2 or coords.shape[0] != vals.shape[-1]:
+        raise ValueError("sensor_coords_xy length must match sensor_values.shape[-1]")
+
+    yy, xx = np.mgrid[0:height, 0:width]
+    grid_pts = np.stack([xx.ravel(), yy.ravel()], axis=-1)
+    tree = cKDTree(coords)
+    _, nn_idx = tree.query(grid_pts, k=1)
+    idx_t = torch.from_numpy(nn_idx.astype(np.int64)).to(device=vals.device)
+    gridded = vals.index_select(2, idx_t)
+    return gridded.reshape(vals.shape[0], vals.shape[1], height, width)
+
+
+def idw_interpolate(
+    sensor_values: torch.Tensor,
+    sensor_coords_xy: Sequence[Sequence[int]],
+    *,
+    height: int = 192,
+    width: int = 256,
+    power: float = 2.0,
+    k_neighbors: int = 8,
+) -> torch.Tensor:
+    """Inverse-distance weighting (IDW) interpolation from sparse sensor observations."""
+    if sensor_values.ndim == 2:
+        vals = sensor_values.unsqueeze(1)
+    elif sensor_values.ndim == 3:
+        vals = sensor_values
+    else:
+        raise ValueError(f"sensor_values must have shape [B, K] or [B, C, K]; got {tuple(sensor_values.shape)}")
+    n_sensors = vals.shape[-1]
+    coords = np.asarray(sensor_coords_xy, dtype=np.float64)
+    if coords.ndim != 2 or coords.shape[1] != 2 or coords.shape[0] != n_sensors:
+        raise ValueError("sensor_coords_xy length must match sensor_values.shape[-1]")
+
+    k_eff = min(int(k_neighbors), n_sensors)
+    yy, xx = np.mgrid[0:height, 0:width]
+    grid_pts = np.stack([xx.ravel(), yy.ravel()], axis=-1)
+    tree = cKDTree(coords)
+    dists, nn_idx = tree.query(grid_pts, k=k_eff)
+    if k_eff == 1:
+        dists = dists[:, None]
+        nn_idx = nn_idx[:, None]
+
+    exact = dists[:, 0] < 1e-12
+    weights = np.zeros_like(dists, dtype=np.float64)
+    safe_d = np.maximum(dists[~exact], 1e-12)
+    w_non = 1.0 / (safe_d ** float(power))
+    w_non /= np.sum(w_non, axis=1, keepdims=True)
+    weights[~exact] = w_non
+    weights[exact, 0] = 1.0
+
+    idx_t = torch.from_numpy(nn_idx.astype(np.int64)).to(device=vals.device)  # [H*W, k]
+    w_t = torch.from_numpy(weights.astype(np.float32)).to(device=vals.device, dtype=vals.dtype)  # [H*W, k]
+    gathered = vals[:, :, idx_t]  # [B, C, H*W, k]
+    out = (gathered * w_t.view(1, 1, height * width, k_eff)).sum(dim=-1)
+    return out.reshape(vals.shape[0], vals.shape[1], height, width)
+
+
+def inpaint_nearest_fill(observation: torch.Tensor, known_mask: torch.Tensor) -> torch.Tensor:
+    """Fill arbitrary missing regions in ``[B, C, H, W]`` by Euclidean nearest observed pixel."""
+    if observation.shape != known_mask.shape:
+        raise ValueError("observation and known_mask must have the same shape")
+    result = observation.clone()
+    obs_np = observation.detach().cpu().numpy()
+    km_np = known_mask.detach().cpu().numpy().astype(bool)
+    for b in range(obs_np.shape[0]):
+        for c in range(obs_np.shape[1]):
+            km = km_np[b, c]
+            if np.all(km) or not np.any(km):
+                continue
+            _, indices = distance_transform_edt(~km, return_distances=True, return_indices=True)
+            filled = obs_np[b, c][indices[0], indices[1]]
+            result[b, c] = torch.from_numpy(filled).to(device=observation.device, dtype=observation.dtype)
+    return result
+
+
+class SpatialUNet(nn.Module):
+    """U-Net baseline for inpainting, spatial super-resolution, or sparse sensors.
+
+    Inputs and outputs use normalized single-channel tensors shaped ``[B,1,H,W]``
+    (or ``[B,K]`` / ``[B,1,K]`` sensor readings when ``task='sensors'``).
     For inpainting, ``observation`` is a full-resolution image with its missing
-    rectangle zeroed out. The operator supplies a boolean known-pixel mask.
+    region zeroed out. The operator supplies a boolean known-pixel mask.
     For super-resolution, ``observation`` is the low-resolution image; a bicubic
     resize is used as a base and the network predicts a residual.
+    For sensors, ``observation`` is gridded via Voronoi tessellation and paired
+    with the binary sensor mask; the network predicts a residual over Voronoi.
     """
 
     def __init__(self, task: str, base_channels: int = 32):
         super().__init__()
-        if task not in {"inpaint", "sr"}:
-            raise ValueError("task must be 'inpaint' or 'sr'")
+        if task not in {"inpaint", "sr", "sensors"}:
+            raise ValueError("task must be 'inpaint', 'sr', or 'sensors'")
         self.task = task
-        input_channels = 2 if task == "inpaint" else 1
+        input_channels = 2 if task in {"inpaint", "sensors"} else 1
         channels = [base_channels, base_channels * 2, base_channels * 4, base_channels * 8]
         self.enc1 = _DoubleConv(input_channels, channels[0])
         self.enc2 = _DoubleConv(channels[0], channels[1])
@@ -72,10 +172,23 @@ class SpatialUNet(nn.Module):
         return self.output(decoded)
 
     def forward(self, observation: torch.Tensor, operator: Any) -> torch.Tensor:
-        if observation.ndim != 4 or observation.shape[1] != 1:
-            raise ValueError("observation must have shape [B,1,H,W]")
         if getattr(operator, "task", self.task) != self.task:
             raise ValueError("operator task does not match this U-Net")
+
+        if self.task == "sensors":
+            vor = voronoi_interpolate(
+                observation,
+                operator.sensor_coords_xy,
+                height=int(operator.height),
+                width=int(operator.width),
+            )
+            if vor.shape[1] != 1:
+                raise ValueError("SpatialUNet supports single-channel observations only")
+            known = operator.mask(vor)[:, :1].to(device=vor.device, dtype=vor.dtype)
+            return vor + self._network(torch.cat((vor, known), dim=1))
+
+        if observation.ndim != 4 or observation.shape[1] != 1:
+            raise ValueError("observation must have shape [B,1,H,W]")
 
         if self.task == "inpaint":
             known = operator.mask(observation).to(device=observation.device, dtype=torch.bool)
@@ -95,13 +208,31 @@ class SpatialUNet(nn.Module):
 def interpolate(observation: torch.Tensor, operator: Any, method: str) -> torch.Tensor:
     """Return a classical interpolation baseline for the requested task.
 
-    ``harmonic`` solves the discrete Laplace equation inside a central
-    rectangular inpainting mask using DST-I per channel. For super-resolution,
-    use ``bilinear`` or ``bicubic`` to resize to the operator's scale.
+    - ``sr``: ``bilinear`` or ``bicubic``.
+    - ``sensors``: ``voronoi`` or ``idw``.
+    - ``inpaint``: ``harmonic`` (single interior rectangle via DST-I) or ``nearest``
+      (arbitrary mask via Euclidean nearest fill).
     """
+    task = getattr(operator, "task", None)
+    if task == "sensors":
+        if method not in {"voronoi", "idw"}:
+            raise ValueError("sensors interpolation must be 'voronoi' or 'idw'")
+        if method == "voronoi":
+            return voronoi_interpolate(
+                observation,
+                operator.sensor_coords_xy,
+                height=int(operator.height),
+                width=int(operator.width),
+            )
+        return idw_interpolate(
+            observation,
+            operator.sensor_coords_xy,
+            height=int(operator.height),
+            width=int(operator.width),
+        )
+
     if observation.ndim != 4 or observation.shape[1] < 1:
         raise ValueError("observation must have shape [B,C,H,W] with C >= 1")
-    task = getattr(operator, "task", None)
 
     if task == "sr":
         if method not in {"bilinear", "bicubic"}:
@@ -112,14 +243,16 @@ def interpolate(observation: torch.Tensor, operator: Any, method: str) -> torch.
         kwargs = {"align_corners": False} if method in {"bilinear", "bicubic"} else {}
         return F.interpolate(observation, scale_factor=scale, mode=method, **kwargs)
 
-    if task != "inpaint" or method != "harmonic":
-        raise ValueError("inpainting interpolation must use method='harmonic'")
+    if task != "inpaint" or method not in {"harmonic", "nearest"}:
+        raise ValueError("inpainting interpolation must use method='harmonic' or 'nearest'")
     if hasattr(operator, "observation_mask"):
         known = operator.observation_mask(observation).to(device=observation.device, dtype=torch.bool)
     else:
         known = operator.mask(observation).to(device=observation.device, dtype=torch.bool)
     if known.shape != observation.shape:
         raise ValueError("operator mask must match the observation shape")
+    if method == "nearest":
+        return inpaint_nearest_fill(observation, known)
     missing = ~known
     if not torch.all(missing.flatten(2).any(dim=2)):
         return observation.clone()

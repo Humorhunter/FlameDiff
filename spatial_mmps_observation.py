@@ -16,6 +16,7 @@ from __future__ import annotations
 from numbers import Integral
 from typing import Sequence
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -54,6 +55,9 @@ class SpatialObservation:
         task: str,
         *,
         sensor_coords_xy: Sequence[Sequence[int]] | None = None,
+        allow_variable_sensors: bool = False,
+        hole_bounds: tuple[int, int, int, int] | None = None,
+        known_mask: torch.Tensor | np.ndarray | None = None,
         num_channels: int = 1,
         observed_channels: Sequence[int] | None = None,
         sr_scale: int = SCALE,
@@ -91,15 +95,41 @@ class SpatialObservation:
                 f"sr_scale={sr_scale} must evenly divide field dimensions ({self.height}, {self.width})"
             )
         self.scale = int(sr_scale)
-        self.y0, self.y1, self.x0, self.x1 = self.HOLE_BOUNDS
+
+        if known_mask is not None and hole_bounds is not None:
+            raise ValueError("Cannot specify both hole_bounds and known_mask")
+        self._custom_known_mask_cpu: torch.Tensor | None = None
+        if known_mask is not None:
+            km = torch.as_tensor(known_mask, dtype=torch.bool).cpu()
+            if km.shape != (self.height, self.width):
+                raise ValueError(f"known_mask must have shape ({self.height}, {self.width}); got {tuple(km.shape)}")
+            if not bool(km.any().item()) or not bool((~km).any().item()):
+                raise ValueError("known_mask must contain both observed (True) and missing (False) pixels")
+            self._custom_known_mask_cpu = km
+            self.y0, self.y1, self.x0, self.x1 = self.HOLE_BOUNDS
+        elif hole_bounds is not None:
+            if len(hole_bounds) != 4 or any(isinstance(v, bool) or not isinstance(v, Integral) for v in hole_bounds):
+                raise ValueError("hole_bounds must be four integers (y0, y1, x0, x1)")
+            y0, y1, x0, x1 = (int(v) for v in hole_bounds)
+            if not (0 <= y0 < y1 <= self.height and 0 <= x0 < x1 <= self.width):
+                raise ValueError(f"hole_bounds {(y0, y1, x0, x1)} out of range for ({self.height}, {self.width})")
+            if y0 == 0 and y1 == self.height and x0 == 0 and x1 == self.width:
+                raise ValueError("hole_bounds cannot mask the entire image")
+            self.y0, self.y1, self.x0, self.x1 = y0, y1, x0, x1
+        else:
+            self.y0, self.y1, self.x0, self.x1 = self.HOLE_BOUNDS
 
         coords_input = DEFAULT_SENSOR_COORDS_XY if sensor_coords_xy is None else sensor_coords_xy
         try:
             coords = tuple(tuple(point) for point in coords_input)
         except TypeError as exc:
-            raise ValueError("sensor_coords_xy must contain eight (x, y) integer pairs") from exc
-        if len(coords) != 8 or any(len(point) != 2 for point in coords):
-            raise ValueError("sensor_coords_xy must contain exactly eight (x, y) pairs")
+            raise ValueError("sensor_coords_xy must contain (x, y) integer pairs") from exc
+        if not allow_variable_sensors:
+            if len(coords) != 8 or any(len(point) != 2 for point in coords):
+                raise ValueError("sensor_coords_xy must contain exactly eight (x, y) pairs")
+        else:
+            if not (1 <= len(coords) <= self.height * self.width) or any(len(point) != 2 for point in coords):
+                raise ValueError("sensor_coords_xy must contain between 1 and H*W (x, y) pairs")
         if any(
             isinstance(value, bool) or not isinstance(value, Integral)
             for point in coords
@@ -107,7 +137,8 @@ class SpatialObservation:
         ):
             raise ValueError("sensor coordinates must be integers")
         self.sensor_coords_xy = tuple((int(x), int(y)) for x, y in coords)
-        if len(set(self.sensor_coords_xy)) != 8:
+        self.num_sensors = len(self.sensor_coords_xy)
+        if len(set(self.sensor_coords_xy)) != self.num_sensors:
             raise ValueError("sensor coordinates must be distinct")
         if any(
             not (0 <= x < self.width and 0 <= y < self.height)
@@ -121,6 +152,109 @@ class SpatialObservation:
         self._sensor_pixel_mask_cache: dict[torch.device, torch.Tensor] = {}
         self._base_mask_cache: dict[torch.device, torch.Tensor] = {}
         self._obs_spatial_mask_cache: dict[torch.device, torch.Tensor] = {}
+
+    @classmethod
+    def from_random_sensors(
+        cls,
+        *,
+        num_sensors: int | None = None,
+        sparsity: float | None = None,
+        seed: int = 0,
+        num_channels: int = 1,
+        observed_channels: Sequence[int] | None = None,
+    ) -> "SpatialObservation":
+        """Construct a sparse sensor operator with random uniform spatial sampling."""
+        if (num_sensors is None) == (sparsity is None):
+            raise ValueError("Specify exactly one of num_sensors or sparsity")
+        _, h, w = cls.FIELD_SHAPE
+        total = h * w
+        if sparsity is not None:
+            if not (0.0 < float(sparsity) < 1.0):
+                raise ValueError("sparsity must lie strictly in (0, 1)")
+            k = max(1, min(total, int(round(float(sparsity) * total))))
+        else:
+            if isinstance(num_sensors, bool) or not isinstance(num_sensors, Integral) or not (1 <= int(num_sensors) <= total):
+                raise ValueError(f"num_sensors must be an integer in [1, {total}]")
+            k = int(num_sensors)
+        rng = np.random.default_rng(int(seed))
+        flat_idx = np.sort(rng.choice(total, size=k, replace=False))
+        coords = tuple((int(idx % w), int(idx // w)) for idx in flat_idx)
+        return cls(
+            "sensors",
+            sensor_coords_xy=coords,
+            allow_variable_sensors=True,
+            num_channels=num_channels,
+            observed_channels=observed_channels,
+        )
+
+    @classmethod
+    def from_random_inpaint(
+        cls,
+        *,
+        box_hw: tuple[int, int] = (64, 64),
+        num_boxes: int = 1,
+        seed: int = 0,
+        margin: int = 8,
+        num_channels: int = 1,
+        observed_channels: Sequence[int] | None = None,
+    ) -> "SpatialObservation":
+        """Construct an inpainting operator with random rectangular damaged region(s)."""
+        _, h, w = cls.FIELD_SHAPE
+        bh, bw = int(box_hw[0]), int(box_hw[1])
+        m = int(margin)
+        if bh <= 0 or bw <= 0 or bh >= h - 2 * m or bw >= w - 2 * m:
+            raise ValueError(f"Invalid box_hw={box_hw} with margin={margin} for ({h}, {w})")
+        if int(num_boxes) < 1:
+            raise ValueError("num_boxes must be >= 1")
+        rng = np.random.default_rng(int(seed))
+        mask = np.ones((h, w), dtype=bool)
+        for _ in range(int(num_boxes)):
+            y0 = int(rng.integers(m, h - m - bh + 1))
+            x0 = int(rng.integers(m, w - m - bw + 1))
+            mask[y0 : y0 + bh, x0 : x0 + bw] = False
+        return cls(
+            "inpaint",
+            known_mask=mask,
+            num_channels=num_channels,
+            observed_channels=observed_channels,
+        )
+
+    @classmethod
+    def from_stripe_inpaint(
+        cls,
+        *,
+        orientation: str = "vertical",
+        width: int = 32,
+        num_stripes: int = 2,
+        seed: int = 0,
+        num_channels: int = 1,
+        observed_channels: Sequence[int] | None = None,
+    ) -> "SpatialObservation":
+        """Construct an inpainting operator simulating optical/laser shadow stripes."""
+        if orientation not in {"vertical", "horizontal"}:
+            raise ValueError("orientation must be 'vertical' or 'horizontal'")
+        _, h, w = cls.FIELD_SHAPE
+        sw = int(width)
+        ns = int(num_stripes)
+        dim = w if orientation == "vertical" else h
+        if sw <= 0 or ns < 1 or sw * ns >= dim:
+            raise ValueError(f"Invalid stripe width={sw}, num_stripes={ns} for dim={dim}")
+        rng = np.random.default_rng(int(seed))
+        mask = np.ones((h, w), dtype=bool)
+        starts = np.linspace(16, dim - 16 - sw, ns, dtype=int) if ns > 1 else np.array([rng.integers(16, dim - 16 - sw + 1)])
+        jitter = rng.integers(-6, 7, size=len(starts))
+        for st, jt in zip(starts, jitter):
+            s = max(4, min(dim - 4 - sw, int(st + jt)))
+            if orientation == "vertical":
+                mask[:, s : s + sw] = False
+            else:
+                mask[s : s + sw, :] = False
+        return cls(
+            "inpaint",
+            known_mask=mask,
+            num_channels=num_channels,
+            observed_channels=observed_channels,
+        )
 
     def _sensor_indices(self, device: torch.device) -> torch.Tensor:
         indices = self._sensor_indices_cache.get(device)
@@ -150,14 +284,19 @@ class SpatialObservation:
         """Spatial bool mask of shape [1, 1, H, W] for observed channels."""
         mask = self._obs_spatial_mask_cache.get(device)
         if mask is None:
-            mask = torch.ones((1, 1, self.height, self.width), dtype=torch.bool, device=device)
             if self.task == "inpaint":
-                mask[..., self.y0:self.y1, self.x0:self.x1] = False
+                if self._custom_known_mask_cpu is not None:
+                    mask = self._custom_known_mask_cpu.to(device=device).view(1, 1, self.height, self.width)
+                else:
+                    mask = torch.ones((1, 1, self.height, self.width), dtype=torch.bool, device=device)
+                    mask[..., self.y0:self.y1, self.x0:self.x1] = False
             elif self.task == "sensors":
-                mask.zero_()
+                mask = torch.zeros((1, 1, self.height, self.width), dtype=torch.bool, device=device)
                 ys = torch.tensor([y for _, y in self.sensor_coords_xy], dtype=torch.long, device=device)
                 xs = torch.tensor([x for x, _ in self.sensor_coords_xy], dtype=torch.long, device=device)
                 mask[:, 0, ys, xs] = True
+            else:
+                mask = torch.ones((1, 1, self.height, self.width), dtype=torch.bool, device=device)
             self._obs_spatial_mask_cache[device] = mask
         return mask
 
@@ -179,8 +318,8 @@ class SpatialObservation:
         """Observation shape excluding batch."""
         if self.task == "sensors":
             if self.num_channels == 1:
-                return (8,)
-            return (self.num_observed_channels, 8)
+                return (self.num_sensors,)
+            return (self.num_observed_channels, self.num_sensors)
         if self.task == "inpaint":
             return (self.num_observed_channels, self.height, self.width)
         return (self.num_observed_channels, self.height // self.scale, self.width // self.scale)
@@ -189,8 +328,10 @@ class SpatialObservation:
     def measured_count(self) -> int:
         """Number of scalar measurements per sample."""
         if self.task == "sensors":
-            return 8 * self.num_observed_channels
+            return self.num_sensors * self.num_observed_channels
         if self.task == "inpaint":
+            if self._custom_known_mask_cpu is not None:
+                return int(self._custom_known_mask_cpu.sum().item()) * self.num_observed_channels
             return (self.height * self.width - (self.y1 - self.y0) * (self.x1 - self.x0)) * self.num_observed_channels
         return (self.height // self.scale) * (self.width // self.scale) * self.num_observed_channels
 

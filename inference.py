@@ -29,6 +29,7 @@ import numpy as np
 import torch
 
 from dataset import FlameDiffDataset
+from physics_eval import compute_gradient_metrics, compute_radial_spectra
 from spatial_mmps_observation import SpatialObservation
 from training.FlameAgent import FlameAgent
 from training.config_utils import load_config, resolve_device
@@ -231,12 +232,26 @@ def main() -> None:
             gt_hfs.append(_hf_ratio(g))
             if fn == "T":
                 ious.append(_iou(p, g, 1200.0))
+        grad_m = compute_gradient_metrics(pred_mean[:, c], gt_phys[:, c])
+        spec_m = compute_radial_spectra(pred_mean[:, c], gt_phys[:, c])
+        spec_d1 = compute_radial_spectra(pred_d1[:, c], gt_phys[:, c])
+        pf_m = spec_m["per_frame"]
+        pf_d1 = spec_d1["per_frame"]
         entry = {
             "rmse": float(np.mean(rmses)),
             "mae": float(np.mean(maes)),
             "nmae_pct": float(np.mean(nmaes)),
+            "grad_mae": float(np.mean(grad_m["grad_mae"])),
+            "grad_mag_rmse": float(np.mean(grad_m["grad_mag_rmse"])),
+            "flame_front_rmse": float(np.mean(grad_m["flame_front_rmse"])),
             "hf_pct_d1": float(np.mean(hfs) * 100.0),
+            "hf_pct_mean": float(np.mean(pf_m["hf_pct_pred"])),
             "hf_pct_gt": float(np.mean(gt_hfs) * 100.0),
+            "hf_power_retention_d1": float(np.mean(pf_d1["hf_power_retention"])),
+            "hf_power_retention_mean": float(np.mean(pf_m["hf_power_retention"])),
+            "band_rmse_low": float(np.mean(pf_m["band_rmse_low"])),
+            "band_rmse_mid": float(np.mean(pf_m["band_rmse_mid"])),
+            "band_rmse_high": float(np.mean(pf_m["band_rmse_high"])),
         }
         if ious:
             entry["iou_1200k"] = float(np.mean(ious))
@@ -244,8 +259,10 @@ def main() -> None:
         extra = f" | 1200K_IoU={entry['iou_1200k']:.3f}" if "iou_1200k" in entry else ""
         print(
             f"[Adap-DPS {args.task}{f'_{args.sr_scale}x' if args.task == 'sr' else ''} | {fn}] "
-            f"RMSE={entry['rmse']:.3g} | MAE={entry['mae']:.3g} | NMAE={entry['nmae_pct']:.2f}%{extra} | "
-            f"HF={entry['hf_pct_d1']:.2f}% (GT {entry['hf_pct_gt']:.2f}%) | {spf:.2f} s/draw-frame",
+            f"RMSE={entry['rmse']:.3g} | MAE={entry['mae']:.3g} | GradMAE={entry['grad_mae']:.3g} | "
+            f"NMAE={entry['nmae_pct']:.2f}%{extra} | "
+            f"HF_Ret(d1/mean)={entry['hf_power_retention_d1']*100:.1f}%/{entry['hf_power_retention_mean']*100:.1f}% | "
+            f"{spf:.2f} s/draw-frame",
             flush=True,
         )
 

@@ -30,34 +30,11 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from physics_eval import summarize_field_metrics
 from spatial_baselines import SpatialUNet
-from spatial_eval import _ssim
 from spatial_mmps_observation import SpatialObservation
 from training.FlameAgent import FlameAgent
 from training.config_utils import resolve_device
-
-
-def _nmae_pct(pred: np.ndarray, tgt: np.ndarray) -> float:
-    denom = float(np.abs(tgt).sum())
-    return float(100.0 * np.abs(pred - tgt).sum() / denom) if denom > 1e-30 else 0.0
-
-
-def _hf_pct(field_2d: np.ndarray) -> float:
-    x = np.asarray(field_2d, dtype=np.float64)
-    x = x - x.mean()
-    spec = np.abs(np.fft.rfft2(x)) ** 2
-    fy = np.fft.fftfreq(x.shape[0])[:, None]
-    fx = np.fft.rfftfreq(x.shape[1])[None, :]
-    kr = np.sqrt(fy * fy + fx * fx)
-    total = float(spec.sum())
-    return float(100.0 * spec[kr >= 0.125].sum() / total) if total > 1e-18 else 0.0
-
-
-def _iou(pred: np.ndarray, tgt: np.ndarray, thresh: float = 1200.0) -> float:
-    pm = pred >= thresh
-    tm = tgt >= thresh
-    u = np.logical_or(pm, tm).sum()
-    return float(np.logical_and(pm, tm).sum() / u) if u > 0 else 1.0
 
 
 def _summarize_metrics(
@@ -68,53 +45,15 @@ def _summarize_metrics(
     train_range: Tuple[float, float],
     seconds_per_draw_frame: float,
 ) -> Dict[str, Any]:
-    lo, hi = float(train_range[0]), float(train_range[1])
-    span = hi - lo
-    region = torch.ones((1, 1, gt_k.shape[1], gt_k.shape[2]), dtype=torch.bool)
-
-    rmses, maes, nmaes, ssims, ious, hf_d1s, hf_gts = [], [], [], [], [], [], []
-    by_case: Dict[str, List[float]] = {}
-
-    for i in range(len(gt_k)):
-        p = pred_mean_k[i]
-        p1 = pred_d1_k[i]
-        g = gt_k[i]
-        diff = p - g
-        rmse = float(np.sqrt(np.mean(diff ** 2)))
-        mae = float(np.mean(np.abs(diff)))
-        nmae = _nmae_pct(p, g)
-        p_n = torch.from_numpy(((p - lo) / span).astype(np.float32))[None, None]
-        g_n = torch.from_numpy(((g - lo) / span).astype(np.float32))[None, None]
-        ssim = float(_ssim(p_n, g_n, region))
-        iou = _iou(p, g, 1200.0)
-        hf1 = _hf_pct(p1)
-        hfg = _hf_pct(g)
-
-        rmses.append(rmse)
-        maes.append(mae)
-        nmaes.append(nmae)
-        ssims.append(ssim)
-        ious.append(iou)
-        hf_d1s.append(hf1)
-        hf_gts.append(hfg)
-        by_case.setdefault(cases[i], []).append(rmse)
-
-    def _ms(vals: List[float]) -> Dict[str, float]:
-        arr = np.asarray(vals, dtype=np.float64)
-        return {"mean": float(arr.mean()), "std": float(arr.std(ddof=0))}
-
-    return {
-        "n_samples": len(gt_k),
-        "seconds_per_draw_frame": float(seconds_per_draw_frame),
-        "rmse_k": _ms(rmses),
-        "mae_k": _ms(maes),
-        "nmae_pct": _ms(nmaes),
-        "ssim": _ms(ssims),
-        "iou_1200k": _ms(ious),
-        "hf_pct_d1": _ms(hf_d1s),
-        "hf_pct_gt": _ms(hf_gts),
-        "per_case_rmse_mean": {c: float(np.mean(v)) for c, v in sorted(by_case.items())},
-    }
+    return summarize_field_metrics(
+        pred_mean_k,
+        gt_k,
+        pred_d1=pred_d1_k,
+        cases=cases,
+        train_range=train_range,
+        iou_thresh=1200.0,
+        seconds_per_draw_frame=seconds_per_draw_frame,
+    )
 
 
 def _load_panel(
@@ -182,6 +121,7 @@ def _eval_bicubic(
     train_range: Tuple[float, float],
     scale: int,
     device: torch.device,
+    save_fields_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     lo, hi = train_range
     span = hi - lo
@@ -194,6 +134,8 @@ def _eval_bicubic(
     _sync(device)
     spf = (perf_counter() - t0) / len(gt_k)
     pred_k = pred_n.squeeze(1).cpu().numpy() * span + lo
+    if save_fields_path is not None:
+        np.savez_compressed(save_fields_path, gt_k=gt_k, pred_mean_k=pred_k, pred_d1_k=pred_k)
     return _summarize_metrics(pred_k, pred_k, gt_k, cases, train_range, spf)
 
 
@@ -206,6 +148,7 @@ def _eval_unet(
     scale: int,
     batch_size: int,
     device: torch.device,
+    save_fields_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     lo, hi = train_range
     span = hi - lo
@@ -228,6 +171,8 @@ def _eval_unet(
     _sync(device)
     spf = (perf_counter() - t0) / len(gt_k)
     pred_k = np.concatenate(preds_proj, axis=0)
+    if save_fields_path is not None:
+        np.savez_compressed(save_fields_path, gt_k=gt_k, pred_mean_k=pred_k, pred_d1_k=pred_k)
     return _summarize_metrics(pred_k, pred_k, gt_k, cases, train_range, spf)
 
 
@@ -246,6 +191,7 @@ def _eval_adap_dps(
     seed: int,
     use_bf16: bool,
     device: torch.device,
+    save_fields_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     lo, hi = agent.field_ranges["T"]
     span = hi - lo
@@ -296,6 +242,8 @@ def _eval_adap_dps(
     _sync(device)
     spf = (perf_counter() - t0) / (n * draws)
     pred_mean = (pred_sum / draws).astype(np.float32)
+    if save_fields_path is not None:
+        np.savez_compressed(save_fields_path, gt_k=gt_k, pred_mean_k=pred_mean, pred_d1_k=pred_d1)
     return _summarize_metrics(pred_mean, pred_d1, gt_k, cases, train_range, spf)
 
 
@@ -305,14 +253,14 @@ def _format_summary_md(results: Dict[str, Any]) -> str:
     lines = [
         f"# 2×–16× 超分辨率大样本评测结果（N = {n} 帧，mean ± std）",
         "",
-        "| 倍率 | 方法 | RMSE [K] | MAE [K] | NMAE [%] | SSIM | 1200K IoU | HF% (d1) | 耗时 |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| 倍率 | 方法 | RMSE [K] | GradMAE [K] | FrontRMSE [K] | SSIM | 1200K IoU | HF Ret (d1/mean) | Band RMSE L/M/H [K] | 耗时 |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     label_map = {
         "bicubic": "`Bicubic`",
         "unet_proj": "监督 `U-Net`（专用）",
         "unet_4x_cross": "监督 `U-Net`（复用 4×）",
-        "adap_dps": "**新版 `best_ep136 + Adap-DPS`**",
+        "adap_dps": "**`FlameDiff + Adap-DPS`**",
     }
     for sc_key, methods in scales.items():
         first = True
@@ -324,14 +272,25 @@ def _format_summary_md(results: Dict[str, Any]) -> str:
             first = False
             spf = m["seconds_per_draw_frame"]
             t_str = f"{spf*1000:.2f} ms" if spf < 0.05 else f"{spf:.2f} s/draw"
+            gmae = f"{m['grad_mae_k']['mean']:.2f} ± {m['grad_mae_k']['std']:.2f}" if "grad_mae_k" in m else "—"
+            frmse = f"{m['flame_front_rmse_k']['mean']:.2f}" if "flame_front_rmse_k" in m else "—"
+            if "hf_power_retention_d1_pct" in m:
+                hf_ret = f"{m['hf_power_retention_d1_pct']['mean']:.1f}% / {m['hf_power_retention_mean_pct']['mean']:.1f}%"
+            else:
+                hf_ret = f"{m['hf_pct_d1']['mean']:.2f}%"
+            if "band_rmse_low_k" in m:
+                b_str = f"{m['band_rmse_low_k']['mean']:.1f} / {m['band_rmse_mid_k']['mean']:.1f} / {m['band_rmse_high_k']['mean']:.1f}"
+            else:
+                b_str = "—"
             lines.append(
                 f"| {sc_col} | {label_map[mkey]} "
                 f"| {m['rmse_k']['mean']:.2f} ± {m['rmse_k']['std']:.2f} "
-                f"| {m['mae_k']['mean']:.2f} ± {m['mae_k']['std']:.2f} "
-                f"| {m['nmae_pct']['mean']:.2f}% ± {m['nmae_pct']['std']:.2f}% "
+                f"| {gmae} "
+                f"| {frmse} "
                 f"| {m['ssim']['mean']:.4f} ± {m['ssim']['std']:.4f} "
                 f"| {m['iou_1200k']['mean']:.3f} ± {m['iou_1200k']['std']:.3f} "
-                f"| {m['hf_pct_d1']['mean']:.2f}% ± {m['hf_pct_d1']['std']:.2f}% "
+                f"| {hf_ret} "
+                f"| {b_str} "
                 f"| {t_str} |"
             )
     return "\n".join(lines) + "\n"
@@ -355,6 +314,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--bf16", action="store_true", help="Enable CUDA bfloat16 autocast during Adap-DPS (RTX 40xx / A100).")
     p.add_argument("--device", default="auto")
+    p.add_argument("--save-fields", action="store_true", help="Save reconstructed fields .npz per scale/method for spectral plotting.")
     p.add_argument("--resume", action="store_true", help="Skip scales/methods already present in out-dir/results.json.")
     args = p.parse_args()
 
@@ -400,26 +360,30 @@ def main() -> None:
         sc_dict = results["scales"].setdefault(sc_key, {})
 
         if "bicubic" not in sc_dict:
-            m = _eval_bicubic(gt_k, cases, train_range, sc, device)
+            sf = (out_dir / f"fields_{sc_key}_bicubic.npz") if args.save_fields else None
+            m = _eval_bicubic(gt_k, cases, train_range, sc, device, save_fields_path=sf)
             sc_dict["bicubic"] = m
-            print(f"[{sc_key} Bicubic] RMSE={m['rmse_k']['mean']:.2f}±{m['rmse_k']['std']:.2f} K | NMAE={m['nmae_pct']['mean']:.2f}% | SSIM={m['ssim']['mean']:.4f} | HF={m['hf_pct_d1']['mean']:.2f}%", flush=True)
+            print(f"[{sc_key} Bicubic] RMSE={m['rmse_k']['mean']:.2f}±{m['rmse_k']['std']:.2f} K | GradMAE={m['grad_mae_k']['mean']:.2f} K | SSIM={m['ssim']['mean']:.4f} | HF_Ret={m['hf_power_retention_d1_pct']['mean']:.1f}%", flush=True)
             _save()
 
         if args.unet_dir:
             u_ckpt = Path(args.unet_dir) / f"unet_sr_{sc}x.pt"
             if u_ckpt.is_file() and "unet_proj" not in sc_dict:
-                m = _eval_unet(u_ckpt, gt_k, cases, train_range, sc, max(args.batch_size, 15), device)
+                sf = (out_dir / f"fields_{sc_key}_unet.npz") if args.save_fields else None
+                m = _eval_unet(u_ckpt, gt_k, cases, train_range, sc, max(args.batch_size, 15), device, save_fields_path=sf)
                 sc_dict["unet_proj"] = m
-                print(f"[{sc_key} U-Net]   RMSE={m['rmse_k']['mean']:.2f}±{m['rmse_k']['std']:.2f} K | NMAE={m['nmae_pct']['mean']:.2f}% | SSIM={m['ssim']['mean']:.4f} | HF={m['hf_pct_d1']['mean']:.2f}%", flush=True)
+                print(f"[{sc_key} U-Net]   RMSE={m['rmse_k']['mean']:.2f}±{m['rmse_k']['std']:.2f} K | GradMAE={m['grad_mae_k']['mean']:.2f} K | SSIM={m['ssim']['mean']:.4f} | HF_Ret={m['hf_power_retention_d1_pct']['mean']:.1f}%", flush=True)
                 _save()
             u4_ckpt = Path(args.unet_dir) / "unet_sr_4x.pt"
             if sc != 4 and u4_ckpt.is_file() and "unet_4x_cross" not in sc_dict:
-                m = _eval_unet(u4_ckpt, gt_k, cases, train_range, sc, max(args.batch_size, 15), device)
+                sf = (out_dir / f"fields_{sc_key}_unet4x.npz") if args.save_fields else None
+                m = _eval_unet(u4_ckpt, gt_k, cases, train_range, sc, max(args.batch_size, 15), device, save_fields_path=sf)
                 sc_dict["unet_4x_cross"] = m
-                print(f"[{sc_key} U-Net4x] RMSE={m['rmse_k']['mean']:.2f}±{m['rmse_k']['std']:.2f} K | NMAE={m['nmae_pct']['mean']:.2f}%", flush=True)
+                print(f"[{sc_key} U-Net4x] RMSE={m['rmse_k']['mean']:.2f}±{m['rmse_k']['std']:.2f} K | GradMAE={m['grad_mae_k']['mean']:.2f} K", flush=True)
                 _save()
 
         if agent is not None and "adap_dps" not in sc_dict:
+            sf = (out_dir / f"fields_{sc_key}_adap_dps.npz") if args.save_fields else None
             m = _eval_adap_dps(
                 agent,
                 gt_k,
@@ -434,12 +398,13 @@ def main() -> None:
                 seed=args.seed,
                 use_bf16=args.bf16,
                 device=device,
+                save_fields_path=sf,
             )
             sc_dict["adap_dps"] = m
             print(
                 f"[{sc_key} Adap-DPS] RMSE={m['rmse_k']['mean']:.2f}±{m['rmse_k']['std']:.2f} K | "
-                f"NMAE={m['nmae_pct']['mean']:.2f}% | SSIM={m['ssim']['mean']:.4f} | "
-                f"IoU={m['iou_1200k']['mean']:.3f} | HF={m['hf_pct_d1']['mean']:.2f}% (GT {m['hf_pct_gt']['mean']:.2f}%)",
+                f"GradMAE={m['grad_mae_k']['mean']:.2f} K | FrontRMSE={m['flame_front_rmse_k']['mean']:.2f} K | "
+                f"HF_Ret(d1/mean)={m['hf_power_retention_d1_pct']['mean']:.1f}%/{m['hf_power_retention_mean_pct']['mean']:.1f}%",
                 flush=True,
             )
             _save()
