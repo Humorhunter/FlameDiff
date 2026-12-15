@@ -1,0 +1,10 @@
+Task,Method,Full_RMSE_K,Full_RMSE_std_K,Region_RMSE_K,Region_RMSE_std_K,GradMAE_K,FrontRMSE_K,SSIM,HF_Ret_d1_pct,HF_Ret_mean_pct,Region_Uncertainty_std_K,Runtime
+inpaint_center,harmonic,111.15,4.70,222.31,9.40,4.45,218.17,0.8812,64.9,64.9,0.00,2.60 ms
+inpaint_center,unet_inpaint,52.36,8.22,104.72,16.44,3.97,131.73,0.9324,65.3,65.3,0.00,11.28 ms
+inpaint_center,adap_dps,57.22,8.33,114.43,16.65,4.22,135.39,0.9182,87.9,71.2,54.01,0.25 s/draw
+inpaint_rand64,harmonic,35.80,20.86,124.03,72.26,1.09,63.22,0.9740,92.5,92.5,0.00,1.83 ms
+inpaint_rand64,unet_inpaint,120.55,38.90,417.58,134.76,2.66,185.99,0.9331,147.2,147.2,0.00,4.61 ms
+inpaint_rand64,adap_dps,21.07,10.97,72.98,38.00,0.97,43.51,0.9819,97.7,93.7,34.90,0.26 s/draw
+inpaint_stripe,nearest,23.56,4.17,47.11,8.34,1.37,44.24,0.9695,105.3,105.3,0.00,3.69 ms
+inpaint_stripe,unet_inpaint,97.20,18.38,194.41,36.75,4.64,128.85,0.8584,131.9,131.9,0.00,4.84 ms
+inpaint_stripe,adap_dps,18.16,3.42,36.32,6.83,1.16,31.55,0.9767,97.6,92.8,14.00,0.25 s/draw
