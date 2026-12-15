@@ -492,22 +492,21 @@ def main() -> None:
         m.eval()
         return m
 
+    def _load_spatial_unet(ckpt_path: Optional[str | Path], task_name: str) -> Optional[SpatialUNet]:
+        if not ckpt_path:
+            return None
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        base_ch = int(ck.get("base_channels", ck.get("unet_channels", 32)))
+        state_dict = ck.get("state_dict", ck.get("weights"))
+        m = SpatialUNet(task_name, base_channels=base_ch).to(device)
+        m.load_state_dict(state_dict)
+        m.eval()
+        return m
+
     fno_sr = _load_fno(args.fno_sr_ckpt, "sr")
     fno_sensors = _load_fno(args.fno_sensors_ckpt, "sensors")
-
-    unet_sensors = None
-    if args.unet_sensors_ckpt:
-        ck = torch.load(args.unet_sensors_ckpt, map_location="cpu", weights_only=False)
-        unet_sensors = SpatialUNet("sensors", base_channels=int(ck.get("base_channels", 32))).to(device)
-        unet_sensors.load_state_dict(ck["state_dict"])
-        unet_sensors.eval()
-
-    unet_inpaint = None
-    if args.unet_inpaint_ckpt:
-        ck = torch.load(args.unet_inpaint_ckpt, map_location="cpu", weights_only=False)
-        unet_inpaint = SpatialUNet("inpaint", base_channels=int(ck.get("base_channels", 32))).to(device)
-        unet_inpaint.load_state_dict(ck["state_dict"])
-        unet_inpaint.eval()
+    unet_sensors = _load_spatial_unet(args.unet_sensors_ckpt, "sensors")
+    unet_inpaint = _load_spatial_unet(args.unet_inpaint_ckpt, "inpaint")
 
     if args.resume and res_path.is_file():
         results = json.loads(res_path.read_text(encoding="utf-8"))
@@ -546,9 +545,8 @@ def main() -> None:
             if args.unet_sr_dir:
                 uck = Path(args.unet_sr_dir) / f"unet_sr_{spec['scale']}x.pt"
                 if uck.is_file() and "unet" not in t_dict:
-                    ck = torch.load(uck, map_location="cpu", weights_only=False)
-                    um = SpatialUNet("sr", base_channels=int(ck.get("base_channels", 32))).to(device)
-                    um.load_state_dict(ck["state_dict"])
+                    um = _load_spatial_unet(uck, "sr")
+                    assert um is not None
                     m, pred = _eval_deterministic_model(um, spec, ops, gt_k, cases, train_range, norm_std, args.batch_size, args.seed, device)
                     t_dict["unet"] = m
                     if args.save_fields:
