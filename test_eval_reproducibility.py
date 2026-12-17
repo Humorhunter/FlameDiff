@@ -185,3 +185,13 @@ def test_cli_resume_checks_actual_panel_and_config_before_reusing(tmp_path, monk
     with pytest.raises(ValueError, match="provenance"):
         panel.main()
     assert result_path.read_bytes() == original
+
+
+def test_ssim_dependency_changes_source_fingerprint(tmp_path, monkeypatch):
+    monkeypatch.setattr(panel, "__file__", str(tmp_path / "eval_multitask_panel.py"))
+    ssim = tmp_path / "spatial_eval.py"
+    ssim.write_text("v1")
+    before = {"code": panel._code_identity()}
+    ssim.write_text("v2")
+    with pytest.raises(ValueError, match="provenance"):
+        panel._validate_resume({"provenance": before, "tasks": {}}, {"code": panel._code_identity()})

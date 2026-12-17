@@ -2,8 +2,12 @@
 
 Canonical **unconditional** FlameDiff codebase built directly on the original FlameDiff structure (`config/default_training.yaml`, `dataset.py`, `encoder_training.py`, `vit_training.py`, `training/FlameAgent.py`, `inference.py`), upgraded to pure PyTorch + PyYAML with leak-free temporal splits, standardized $\mathcal{N}(0,1)$ latents, cosine EMA training, and native **Adaptive Normalized DPS (`Adap-DPS`)** across **`2× / 4× / 8× / 16×` super-resolution**, **8-sensor reconstruction**, and **central inpainting**.
 
-> **Best Pretrained Checkpoints (Release `v1.0-uncond-T-best`)**: [Download on GitHub Releases](https://github.com/Humorhunter/FlameDiff/releases/tag/v1.0-uncond-T-best) (`flamediff_uncond_T_prior_vit_best_ep136.pt`, `autoencoder_best_ep80.pt`, `ep1250.pt`)  
-> **Latest Progress Report**: [`reports/progress_report_20261203.md`](./reports/progress_report_20261203.md) (`2×–16×` `T` SR + `Adap-DPS`) · [All Reports (`reports/`)](./reports/README.md)  
+> **[v2.0 · mslatent3 ep710](https://github.com/Humorhunter/FlameDiff/releases/tag/v2.0-mslatent3-prior-ep710)** · One temperature prior for four SR scales, five sensor settings and three mask geometries.
+>
+> **Legacy Checkpoints (Release `v1.0-uncond-T-best`)**: [Download on GitHub Releases](https://github.com/Humorhunter/FlameDiff/releases/tag/v1.0-uncond-T-best) (`flamediff_uncond_T_prior_vit_best_ep136.pt`, `autoencoder_best_ep80.pt`, `ep1250.pt`)
+>
+> **Latest benchmark** · [ep710 on test135](./reports/ep710_test135/report.md) · [Reproduction steps](./reports/ep710_test135/README.md) · [All Reports (`reports/`)](./reports/README.md)
+>
 > **Archived scripts**: branch `archive/experiments-20261126` | **Original 3299-ep baseline ckpt**: branch `model/epoch-3299`
 
 ---
@@ -20,9 +24,11 @@ Canonical **unconditional** FlameDiff codebase built directly on the original Fl
 | `training/FlameAgent.py` | Pure-PyTorch Stage-2 unconditional diffusion agent: $\mathcal{N}(0,1)$ latent scaling, cosine DDPM, EMA, and native `sample_adap_dps()` |
 | `encoder_training.py` / `vit_training.py` | Canonical Stage-1 AE & Stage-2 unconditional prior training scripts (frozen-AE latent RAM caching, Volta/Ampere/MPS/CPU auto-AMP) |
 | `inference.py` | Native `Adap-DPS` inference & evaluation (`sr 2x–16x`, `sensors`, `inpaint`, `uncond`) reporting `RMSE`, `MAE`, `NMAE (%)`, `1200K IoU`, `HF%` |
+| `eval_multitask_panel.py` | Paired observations, checkpoint and panel hashes, strict resume, four-draw timing |
+| `generate_ep710_report.py` | Validate and summarize a full test135 run with CSV exports |
 | `eval_sr_panel.py` | Batched multi-scale (`2×–16×`) evaluation on expanded test panels (`test45` / `test135` / `full`) reporting `mean ± std` with `--resume` |
 | `train_eval_sr_multiscale_unet.py` | Dedicated per-scale (`2× / 4× / 8× / 16×`) supervised U-Net SR baselines |
-| `test_uncond_flamediff.py` / `test_spatial_mmps.py` | 30-test end-to-end verification suite |
+| `test_uncond_flamediff.py` / `test_spatial_mmps.py` | Core end-to-end verification. Run `python -m pytest -q` to include physics and reproducibility tests |
 
 ---
 

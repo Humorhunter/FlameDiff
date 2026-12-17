@@ -233,10 +233,10 @@ def _code_identity() -> Dict[str, Any]:
     root = Path(__file__).resolve().parent
     files = [root / name for name in (
         "eval_multitask_panel.py", "physics_eval.py", "spatial_baselines.py",
-        "spatial_mmps_observation.py", "dataset.py"
+        "spatial_mmps_observation.py", "dataset.py", "spatial_eval.py"
     )]
-    files += sorted((root / "model").glob("*.py"))
-    files += sorted((root / "training").glob("*.py"))
+    files += sorted((root / "model").glob("*.py"), key=lambda p: p.name)
+    files += sorted((root / "training").glob("*.py"), key=lambda p: p.name)
     digest = hashlib.sha256()
     for path in files:
         if path.is_file():
