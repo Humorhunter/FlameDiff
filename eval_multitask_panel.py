@@ -18,8 +18,13 @@ Supported task tokens (``--tasks``):
 from __future__ import annotations
 
 import argparse
+import hashlib
+from importlib.metadata import version
 import json
+import os
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, List, Optional, Tuple
@@ -178,12 +183,105 @@ def _inpaint_region_mask(ops: List[SpatialObservation], n_samples: int) -> Optio
     return np.stack(masks, axis=0)
 
 
+def _sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _checkpoint_identity(path: str | Path, ckpt: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Identify the actual checkpoint contents and record training metadata when present."""
+    path = Path(path)
+    if ckpt is None:
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    epoch = ckpt.get("epoch")
+    val_loss = ckpt.get("val_loss")
+    return {
+        "filename": path.name,
+        "sha256": _sha256_file(path),
+        "epoch": int(epoch) if epoch is not None else None,
+        "val_loss": float(val_loss) if val_loss is not None else None,
+    }
+
+
+def _validate_resume(results: Dict[str, Any], provenance: Dict[str, Any]) -> None:
+    """Refuse to reuse results created with different or missing provenance."""
+    if results.get("provenance") != provenance:
+        raise ValueError("Resume provenance mismatch or missing provenance. Use a new output directory.")
+    if not isinstance(results.get("tasks"), dict):
+        raise ValueError("Resume results have no valid tasks mapping. Use a new output directory.")
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Replace the destination only after a complete write on the same filesystem."""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temp_path = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+
+
+def _code_identity() -> Dict[str, Any]:
+    root = Path(__file__).resolve().parent
+    files = [root / name for name in (
+        "eval_multitask_panel.py", "physics_eval.py", "spatial_baselines.py",
+        "spatial_mmps_observation.py", "dataset.py"
+    )]
+    files += sorted((root / "model").glob("*.py"))
+    files += sorted((root / "training").glob("*.py"))
+    digest = hashlib.sha256()
+    for path in files:
+        if path.is_file():
+            digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+            digest.update(bytes.fromhex(_sha256_file(path)))
+    try:
+        revision = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        revision = None
+    return {"git_commit": revision, "source_sha256": digest.hexdigest()}
+
+
+def _observation_identity(ops: List[SpatialObservation], spec: Dict[str, Any]) -> str:
+    """Hash ordered observation layouts, including per-frame masks."""
+    digest = hashlib.sha256()
+    for op in ops:
+        if spec["family"] == "sensors":
+            digest.update(np.asarray(op._sensor_indices_cpu, dtype="<i8").tobytes())
+        elif spec["family"] == "inpaint":
+            digest.update(op.mask().numpy().tobytes())
+        else:
+            digest.update(str(op.scale).encode("ascii") + b"\0")
+    return digest.hexdigest()
+
+
 def _apply_obs_noise(obs: torch.Tensor, noise_frac: float, norm_std: float, seed: int) -> torch.Tensor:
     if noise_frac <= 0.0:
         return obs
     g = torch.Generator(device="cpu").manual_seed(int(seed))
     noise = torch.randn(obs.shape, generator=g, dtype=obs.dtype).to(obs.device)
     return obs + noise * (float(noise_frac) * float(norm_std))
+
+
+def _apply_batch_obs_noise(
+    obs: torch.Tensor, noise_frac: float, norm_std: float, seed: int, start: int = 0
+) -> torch.Tensor:
+    """Use the same per-frame CPU random streams as single-frame baselines."""
+    if noise_frac <= 0.0:
+        return obs
+    return torch.cat([
+        _apply_obs_noise(obs[i:i + 1], noise_frac, norm_std, seed + start + i)
+        for i in range(len(obs))
+    ], dim=0)
 
 
 def _eval_classical(
@@ -336,7 +434,7 @@ def _eval_adap_dps_task(
 
         if fam == "sr" or (fam == "sensors" and spec["fixed8"]) or (fam == "inpaint" and spec["variant"] == "center"):
             op = ops[0]
-            obs = _apply_obs_noise(op.measure(gt_n), spec["noise"], norm_std, seed + 5000 + start)
+            obs = _apply_batch_obs_noise(op.measure(gt_n), spec["noise"], norm_std, seed + 5000, start)
             measure_fn = op.measure
             project_fn = op.project
         elif fam == "sensors":
@@ -344,7 +442,7 @@ def _eval_adap_dps_task(
                 [torch.tensor(ops[i]._sensor_indices_cpu, dtype=torch.long) for i in range(start, end)], dim=0
             ).to(device)  # [B, K]
             obs = torch.gather(gt_n.flatten(2).squeeze(1), 1, idx_batch)  # [B, K]
-            obs = _apply_obs_noise(obs, spec["noise"], norm_std, seed + 5000 + start)
+            obs = _apply_batch_obs_noise(obs, spec["noise"], norm_std, seed + 5000, start)
 
             def measure_fn(field: torch.Tensor, _idx: torch.Tensor = idx_batch) -> torch.Tensor:
                 return torch.gather(field.flatten(2).squeeze(1), 1, _idx)
@@ -379,9 +477,12 @@ def _eval_adap_dps_task(
             proj_n = project_fn(raw_n.float(), obs)
             proj_k = agent.denormalize(proj_n).squeeze(1).cpu().numpy()
             all_draws[d, start:end] = proj_k.astype(np.float32)
+        if n >= 15:
+            print(f"[{spec['token']}] Adap-DPS {end}/{n} frames, {draws} draws, {perf_counter()-t0:.1f}s", flush=True)
 
     _sync(device)
-    spf = (perf_counter() - t0) / (n * draws)
+    seconds_per_frame = (perf_counter() - t0) / n
+    spf = seconds_per_frame / draws
     pred_mean = all_draws.mean(axis=0).astype(np.float32)
     pred_d1 = all_draws[0]
     pred_std = all_draws.std(axis=0).astype(np.float32) if draws > 1 else None
@@ -397,6 +498,7 @@ def _eval_adap_dps_task(
         region_mask=reg_mask,
         pred_std=pred_std,
     )
+    m["seconds_per_frame"] = float(seconds_per_frame)
     return m, pred_mean, pred_d1, (pred_std if pred_std is not None else np.zeros_like(pred_mean))
 
 
@@ -415,7 +517,8 @@ def _format_summary_md(results: Dict[str, Any]) -> str:
             first = False
             reg = f"{m['region_rmse_k']['mean']:.2f}" if "region_rmse_k" in m else "—"
             spf = m["seconds_per_draw_frame"]
-            t_str = f"{spf*1000:.2f} ms" if spf < 0.05 else f"{spf:.2f} s/draw"
+            total = m.get("seconds_per_frame", spf)
+            t_str = f"{total*1000:.2f} ms/frame" if total < 0.05 else f"{total:.2f} s/frame"
             hf_ret = f"{m['hf_power_retention_d1_pct']['mean']:.1f}% / {m['hf_power_retention_mean_pct']['mean']:.1f}%"
             lines.append(
                 f"| {t_col} | `{mname}` "
@@ -464,16 +567,27 @@ def main() -> None:
     res_path = out_dir / "results.json"
     md_path = out_dir / "summary.md"
 
-    gt_k, cases, _, _, train_range = _load_panel(args.npz, args.data_root, args.panel, args.max_samples)
+    gt_k, cases, slices, frames, train_range = _load_panel(args.npz, args.data_root, args.panel, args.max_samples)
     task_tokens = [s.strip() for s in args.tasks.split(",") if s.strip()]
     task_specs = [parse_task_token(tok) for tok in task_tokens]
 
+    if args.batch_size < 1 or args.steps < 1 or args.draws < 1:
+        p.error("--batch-size, --steps and --draws must be positive")
+    if len(set(task_tokens)) != len(task_tokens) or not task_tokens or len(gt_k) == 0:
+        p.error("Tasks must be unique and the panel must contain samples")
+    checkpoints: Dict[str, Any] = {}
     agent = None
     norm_std = float(args.norm_std)
     if args.prior_ckpt:
         from training.FlameAgent import FlameAgent
 
-        agent, _ = FlameAgent.from_checkpoint(args.prior_ckpt, device=device)
+        agent, prior_ckpt = FlameAgent.from_checkpoint(args.prior_ckpt, device=device)
+        checkpoints["prior"] = _checkpoint_identity(args.prior_ckpt, prior_ckpt)
+        del prior_ckpt
+        if tuple(agent.fields) != ("T",):
+            raise ValueError("The multi-task temperature panel requires a T-only prior")
+        if not np.allclose(agent.field_ranges["T"], train_range, rtol=1e-6, atol=1e-4):
+            raise ValueError("Prior and panel temperature normalization ranges differ")
         if agent.channel_stats and "T" in agent.channel_stats:
             norm_std = float(agent.channel_stats["T"]["norm_std"])
 
@@ -481,6 +595,7 @@ def main() -> None:
         if not ckpt_path:
             return None
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        checkpoints[f"fno_{task_name}"] = _checkpoint_identity(ckpt_path, ck)
         m = SpatialFNO(
             task_name,
             modes1=int(ck.get("modes", 24)),
@@ -508,8 +623,57 @@ def main() -> None:
     unet_sensors = _load_spatial_unet(args.unet_sensors_ckpt, "sensors")
     unet_inpaint = _load_spatial_unet(args.unet_inpaint_ckpt, "inpaint")
 
-    if args.resume and res_path.is_file():
+    if args.unet_sr_dir:
+        for scale in sorted({spec["scale"] for spec in task_specs if spec["family"] == "sr"}):
+            path = Path(args.unet_sr_dir) / f"unet_sr_{scale}x.pt"
+            checkpoints[f"unet_sr_{scale}x"] = _checkpoint_identity(path)
+    for name, path in (("unet_sensors", args.unet_sensors_ckpt), ("unet_inpaint", args.unet_inpaint_ckpt)):
+        if path:
+            checkpoints[name] = _checkpoint_identity(path)
+
+    task_ops = {
+        spec["token"]: _build_ops_for_task(spec, len(gt_k), shared_mask=args.shared_mask, seed=args.seed)
+        for spec in task_specs
+    }
+    gt_bytes = np.ascontiguousarray(gt_k)
+    provenance = {
+        "schema_version": 1,
+        "checkpoints": checkpoints,
+        "samples": {
+            "sha256": hashlib.sha256(gt_bytes.tobytes()).hexdigest(),
+            "shape": list(gt_bytes.shape),
+            "dtype": str(gt_bytes.dtype),
+            "metadata": [
+                {"case": str(case), "slice": str(sl), "frame": int(frame)}
+                for case, sl, frame in zip(cases, slices, frames)
+            ],
+        },
+        "config": {
+            "panel": args.panel, "tasks": task_tokens, "train_range": list(train_range),
+            "steps": args.steps, "draws": args.draws, "dps_weight": args.dps_weight,
+            "guidance_max_timestep": args.guidance_max_timestep, "batch_size": args.batch_size,
+            "seed": args.seed, "shared_mask": args.shared_mask, "norm_std": norm_std,
+            "bf16": args.bf16, "device": str(device), "save_fields": args.save_fields,
+        },
+        "observation": {
+            "noise_seed": "seed + 5000 + sample_index, CPU torch.Generator per frame",
+            "layout_sha256": {
+                spec["token"]: _observation_identity(task_ops[spec["token"]], spec)
+                for spec in task_specs
+            },
+        },
+        "code": _code_identity(),
+        "runtime": {
+            "torch": str(torch.__version__), "numpy": str(np.__version__), "scipy": version("scipy"),
+            "diffusers": version("diffusers") if agent is not None else None,
+            "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        },
+    }
+    if res_path.is_file():
+        if not args.resume:
+            raise FileExistsError(f"{res_path} already exists. Use --resume or a new output directory.")
         results = json.loads(res_path.read_text(encoding="utf-8"))
+        _validate_resume(results, provenance)
     else:
         results = {
             "device": str(device),
@@ -518,17 +682,18 @@ def main() -> None:
             "steps": args.steps,
             "draws": args.draws,
             "dps_weight": args.dps_weight,
+            "provenance": provenance,
             "tasks": {},
         }
 
     def _save() -> None:
-        res_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
-        md_path.write_text(_format_summary_md(results), encoding="utf-8")
+        _atomic_write_text(res_path, json.dumps(results, indent=2, allow_nan=False))
+        _atomic_write_text(md_path, _format_summary_md(results))
 
     for spec in task_specs:
         tok = spec["token"]
         t_dict = results["tasks"].setdefault(tok, {})
-        ops = _build_ops_for_task(spec, len(gt_k), shared_mask=args.shared_mask, seed=args.seed)
+        ops = task_ops[tok]
 
         # Classical baselines
         if not any(k in t_dict for k in ("bicubic", "voronoi", "idw", "harmonic", "nearest")):

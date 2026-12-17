@@ -137,6 +137,9 @@ def test_ae_prior_and_adap_dps_end_to_end(tmp_path: Path, ae_arch: str, prior_ar
     assert uncond.shape == (1, c_in, 192, 256)
     assert torch.isfinite(uncond).all()
 
+    torch.randn(31)  # unrelated global RNG use must not change a seeded trajectory
+    torch.testing.assert_close(uncond, reloaded.sample_unconditional(batch_size=1, steps=3, seed=0))
+
     # Adap-DPS across SR (2x & 16x), sensors, and inpaint
     for task, sc in (("sr", 2), ("sr", 16), ("sensors", 4), ("inpaint", 4)):
         op = SpatialObservation(task, num_channels=c_in, observed_channels=tuple(range(c_in)), sr_scale=sc)
@@ -146,6 +149,10 @@ def test_ae_prior_and_adap_dps_end_to_end(tmp_path: Path, ae_arch: str, prior_ar
         )
         assert raw.shape == (1, c_in, 192, 256) and torch.isfinite(raw).all()
         assert proj.shape == (1, c_in, 192, 256) and torch.isfinite(proj).all()
+        if task == "sr" and sc == 2:
+            torch.randn(31)
+            replay, _ = reloaded.sample_adap_dps(obs, op.measure, steps=3, seed=0, dps_weight=0.30, guidance_max_timestep=950)
+            torch.testing.assert_close(raw, replay)
         meas_err = float((op.measure(proj) - obs).abs().max().item())
         assert meas_err < 1e-5, f"{task}({sc}x) projection error too large: {meas_err}"
 

@@ -225,7 +225,7 @@ class FlameAgent(nn.Module):
         for t in sched.timesteps.tolist():
             tb = torch.full((batch_size, 1), int(t), device=device, dtype=torch.long)
             eps = net(z, None, tb)
-            z = sched.step(eps, int(t), z).prev_sample
+            z = sched.step(eps, int(t), z, generator=g).prev_sample
         return self.decode_standardized(z)
 
     def sample_adap_dps(
@@ -302,11 +302,11 @@ class FlameAgent(nn.Module):
                             torch.zeros_like(eps_d),
                         )
                         eps_cond = eps_d + step_dir
-                        z = sched.step(eps_cond, int(t), zc.detach()).prev_sample
+                        z = sched.step(eps_cond, int(t), zc.detach(), generator=g).prev_sample
                 else:
                     with torch.no_grad():
                         eps = net(z, None, tb)
-                        z = sched.step(eps, int(t), z).prev_sample
+                        z = sched.step(eps, int(t), z, generator=g).prev_sample
         finally:
             torch.backends.mha.set_fastpath_enabled(prev_mha_fastpath)
 
